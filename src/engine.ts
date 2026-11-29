@@ -178,7 +178,8 @@ export class Deck {
     this.fader.connect(this.xfade).connect(mixer.master);
   }
 
-  async load(buffer: AudioBuffer, title: string) {
+  /** Load a track. `saved` is a stored analysis from the library, which skips beat and tempo detection. */
+  async load(buffer: AudioBuffer, title: string, saved?: Analysis | null) {
     this.stopSource();
     this.playing = false;
     this.loop = null;
@@ -192,7 +193,7 @@ export class Deck {
     for (const n of STEM_ORDER) this.stemGains[n].gain.value = 1;
     this.buffer = buffer;
     this.title = title;
-    this.analysis = analyze(buffer);
+    this.analysis = saved ?? analyze(buffer);
     this.key = null;
     this.structure = null;
     this.cuePoint = this.analysis.firstBeat;

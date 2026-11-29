@@ -115,6 +115,7 @@ export class AutomixUI {
   private $ = <T extends HTMLElement>(id: string) => this.el.querySelector(`#${id}`) as T;
 
   toggle() { this.el.hidden = !this.el.hidden; }
+  get open() { return !this.el.hidden; }
 
   private wire() {
     this.$("amxClose").onclick = () => (this.el.hidden = true);
