@@ -104,6 +104,35 @@ export function localBpm(a: Analysis, t: number): number {
   return (60 * (i1 - i0)) / (b[i1] - b[i0]);
 }
 
+/** The parts of an analysis worth keeping between sessions. The waveform is left out on purpose:
+ *  it is large and takes a fraction of a second to rebuild from the audio. */
+export interface GridData {
+  bpm: number;
+  firstBeat: number;
+  beats: Float64Array;
+  mode: "fixed" | "variable";
+  barOffset: number;
+  duration: number;
+  groove: Groove;
+}
+
+export function gridOf(a: Analysis): GridData {
+  return { bpm: a.bpm, firstBeat: a.firstBeat, beats: a.beats.slice(), mode: a.mode, barOffset: a.barOffset, duration: a.duration, groove: { ...a.groove } };
+}
+
+/** Rebuild a full analysis from a saved grid: only the waveform is computed, the beat and tempo work is skipped.
+ *  Returns null when the saved grid does not belong to this audio (different length). */
+export function restoreAnalysis(buf: AudioBuffer, g: GridData): Analysis | null {
+  if (!g || !g.beats || g.beats.length < 2 || Math.abs(g.duration - buf.duration) > 0.1) return null;
+  const bins = bandBins(mixToMono(buf), buf.sampleRate);
+  const a: Analysis = {
+    groove: { ...g.groove }, bpm: g.bpm, firstBeat: g.beats[0], beats: Float64Array.from(g.beats), mode: g.mode, barOffset: g.barOffset,
+    duration: buf.duration, binRate: bins.binRate, peaks: bins.peaks, low: bins.low, mid: bins.mid, high: bins.high,
+  };
+  refresh(a);
+  return a;
+}
+
 function refresh(a: Analysis) {
   const n = a.beats.length;
   a.firstBeat = a.beats[0];

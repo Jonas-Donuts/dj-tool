@@ -19,3 +19,16 @@ declare module "demucs-web" {
     separate(left: Float32Array, right: Float32Array): Promise<SeparationResult>;
   }
 }
+
+// File System Access API (Chrome / Edge). Not yet in TypeScript's DOM library.
+type FsPermissionMode = "read" | "readwrite";
+interface FileSystemHandle {
+  queryPermission(d?: { mode?: FsPermissionMode }): Promise<PermissionState>;
+  requestPermission(d?: { mode?: FsPermissionMode }): Promise<PermissionState>;
+}
+interface FileSystemDirectoryHandle {
+  values(): AsyncIterableIterator<FileSystemFileHandle | FileSystemDirectoryHandle>;
+}
+interface Window {
+  showDirectoryPicker?(o?: { id?: string; mode?: FsPermissionMode; startIn?: string }): Promise<FileSystemDirectoryHandle>;
+}

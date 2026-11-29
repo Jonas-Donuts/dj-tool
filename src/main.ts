@@ -4,17 +4,20 @@ import { PRACTICE_TRACKS, renderPractice, practiceBeatTimes, SONG_TRACKS, render
 import { drawZoom, drawOverview, HOT_COLORS, ZOOM_STEPS, DEFAULT_ZOOM, type Mark } from "./waveform";
 import { readMeta, generatedArt } from "./art";
 import { AutomixUI, profileOf } from "./automix-ui";
-import { planTransitions, harmonizeOrder } from "./mixplan";
+import { planTransitions, harmonizeOrder, genreOf } from "./mixplan";
 import { kickEnvelope } from "./engine";
 import { detectKey, keyName, camelot, transposeKey } from "./key";
 import * as spotify from "./spotify";
 import { initHelp } from "./help";
 import { Recorder, recordingFileName, saveBlob } from "./recorder";
-import { shiftGrid, anchorGrid, scaleGrid, setDownbeat, analyze } from "./analysis";
+import { shiftGrid, anchorGrid, scaleGrid, setDownbeat, analyze, restoreAnalysis, gridOf, type Analysis } from "./analysis";
 import { analyzeStructure } from "./sections";
 import { FX_TYPES, FX_DIVISIONS, FxType } from "./fx";
 import { StemSeparator, StemStatus, StemJob } from "./stems/client";
 import { STEM_ORDER, STEM_LABEL, StemName } from "./stems/protocol";
+import { Library } from "./library/library";
+import { LibraryUI, TRACK_MIME } from "./library/library-ui";
+import { ANALYSIS_VERSION, type TrackRecord } from "./library/types";
 
 type Label = "A" | "B";
 const LABELS: Label[] = ["A", "B"];
@@ -34,6 +37,18 @@ const recorder = new Recorder();
 const rampBeats: Record<Label, number> = { A: 4, B: 4 };
 const artSource: Record<Label, "file" | "spotify" | "generated"> = { A: "generated", B: "generated" };
 let autoSplit = true;
+
+// ---------- library state ----------
+const lib = new Library();
+/** library track on each deck (null for practice tracks and demo songs) */
+const libTrack: Record<Label, string | null> = { A: null, B: null };
+/** last saved cue and grid state per deck, to notice edits */
+const persistSig: Record<Label, { cue: string; grid: string } | null> = { A: null, B: null };
+const playedSec: Record<Label, number> = { A: 0, B: 0 };
+const logged: Record<Label, boolean> = { A: false, B: false };
+const wasPlaying: Record<Label, boolean> = { A: false, B: false };
+let lastStarted: Label | null = null;
+let lastLoaded: Label | null = null;
 
 function ensureMixer(): Mixer {
   if (!mixer) mixer = new Mixer();
@@ -189,6 +204,7 @@ app.innerHTML = `
   <label class="auto" title="Separate every loaded file into vocals, melody, bass and drums right away"><input type="checkbox" id="autosplit" checked /> Auto stems on load</label>
   <span class="hint">Drag audio files anywhere onto the window · pads A: Q W E R / A S D F · B: Y U I O / H J K L · Space = A · Enter = B</span>
   <span class="spacer"></span>
+  <button id="libBtn" class="small lib-btn" title="Open the music library: linked folders, crates, Prepare list and history">☰ LIBRARY</button>
   <button id="amxBtn" class="small amx-btn" title="Open Automix: transition suggestions, harmonic queue and automatic blending">⇄ AUTOMIX</button>
   <label class="auto"><input type="checkbox" id="helpMode" /> Show descriptions</label>
   <div class="spwrap">
@@ -304,17 +320,117 @@ function setMeta(L: Label, title: string, artist: string | undefined, artUrl: st
   jog.classList.add("has-art");
 }
 
-async function loadBuffer(L: Label, buf: AudioBuffer, title: string, artist: string | undefined, artUrl: string, autoStems: boolean, artSrc: "file" | "spotify" | "generated" = "generated") {
+async function loadBuffer(L: Label, buf: AudioBuffer, title: string, artist: string | undefined, artUrl: string, autoStems: boolean, artSrc: "file" | "spotify" | "generated" = "generated", rec?: TrackRecord) {
   const deck = deckOf(L);
   jobs[L]?.cancel();
   jobs[L] = null;
-  await deck.load(buf, title);
+  libTrack[L] = rec?.id ?? null;
+  persistSig[L] = null;
+  playedSec[L] = 0;
+  logged[L] = false;
+  lastLoaded = L;
+  // a track analysed before loads its beat grid from the library: only the waveform is rebuilt
+  const saved = rec && lib.hasCurrentAnalysis(rec) ? restoreAnalysis(buf, rec.grid!) : null;
+  await deck.load(buf, title, saved);
+  if (rec) applySavedCues(deck, rec);
   $<HTMLInputElement>(`${L}-tempoSlider`).value = "0";
   setMeta(L, title, artist, artUrl, artSrc);
   renderStems(L, "Press SPLIT to separate this track");
   // key detection takes a moment, so let the screen update first
-  setTimeout(() => { if (deck.buffer === buf) { deck.key = detectKey(buf); if (deck.analysis) deck.structure = analyzeStructure(buf, deck.analysis, deck.stems ? deck.stems.vocals : null); } }, 30);
-  if (autoStems && autoSplit) void startSplit(L);
+  setTimeout(() => {
+    if (deck.buffer !== buf) return;
+    deck.key = saved && rec?.key ? rec.key : detectKey(buf);
+    if (deck.analysis) {
+      const keep = saved && rec?.structure && (rec.structure.vocalSource === "stems" || !deck.stems);
+      deck.structure = keep ? rec!.structure : analyzeStructure(buf, deck.analysis, deck.stems ? deck.stems.vocals : null);
+    }
+    if (rec) saveAnalysis(rec, deck, buf);
+    persistSig[L] = deckSig(deck);
+  }, 30);
+  if (!autoStems) return;
+  if (rec?.stems) void loadSavedStems(L, rec, buf);
+  else if (autoSplit) void startSplit(L);
+}
+
+// ---------- library: saved analysis, cues and stems ----------
+function applySavedCues(deck: Deck, rec: TrackRecord) {
+  if (rec.hotCues.length) deck.hotCues = Array.from({ length: HOT_CUE_COUNT }, (_, i) => rec.hotCues[i] ?? null);
+  if (rec.loop) deck.lastLoop = { ...rec.loop };
+  if (rec.cuePoint !== null && deck.buffer && rec.cuePoint < deck.buffer.duration) {
+    deck.cuePoint = rec.cuePoint;
+    deck.seek(rec.cuePoint);
+  }
+}
+
+function saveAnalysis(rec: TrackRecord, deck: Deck, buf: AudioBuffer) {
+  if (!deck.analysis) return;
+  lib.update(rec.id, { grid: gridOf(deck.analysis), key: deck.key, structure: deck.structure, analysisVersion: ANALYSIS_VERSION, duration: buf.duration });
+}
+
+/** Two fingerprints of what the user can edit on a deck: cues/loop, and the beat grid. */
+function deckSig(d: Deck): { cue: string; grid: string } {
+  const a = d.analysis;
+  return {
+    cue: `${d.cuePoint.toFixed(3)}|${d.hotCues.map((c) => (c === null ? "-" : c.toFixed(3))).join(",")}|${d.lastLoop ? `${d.lastLoop.start.toFixed(3)}-${d.lastLoop.end.toFixed(3)}` : ""}`,
+    grid: a ? `${a.beats.length}|${a.beats[0].toFixed(4)}|${a.beats[a.beats.length - 1].toFixed(4)}|${a.barOffset}` : "",
+  };
+}
+
+/** Save cue and grid edits back to the library (checked 10x a second, written only when something changed). */
+function persistDeck(L: Label) {
+  const id = libTrack[L], prev = persistSig[L];
+  if (!id || !prev) return;
+  const d = deckOf(L);
+  const now = deckSig(d);
+  if (now.cue !== prev.cue) lib.update(id, { cuePoint: d.cuePoint, hotCues: [...d.hotCues], loop: d.lastLoop ? { ...d.lastLoop } : null });
+  if (now.grid !== prev.grid && d.analysis && d.buffer) {
+    // bars moved, so the sections move with them
+    d.structure = analyzeStructure(d.buffer, d.analysis, d.stems ? d.stems.vocals : null);
+    lib.update(id, { grid: gridOf(d.analysis), structure: d.structure });
+  }
+  persistSig[L] = now;
+}
+
+async function loadSavedStems(L: Label, rec: TrackRecord, buf: AudioBuffer) {
+  const d = deckOf(L);
+  const f = rec.folderId ? lib.folders.get(rec.folderId) : undefined;
+  if (f && lib.access.get(f.id) !== "granted") {
+    renderStems(L, `Saved stems are in "${f.name}": open the library and press Reconnect, or press SPLIT`);
+    return;
+  }
+  renderStems(L, "Loading saved stems…", 0.4);
+  const set = await lib.loadStems(rec);
+  if (d.buffer !== buf) return;
+  if (!set) { renderStems(L, "Saved stems were missing, separating again…"); if (autoSplit) void startSplit(L); return; }
+  d.setStems(set);
+  if (d.analysis && rec.structure?.vocalSource !== "stems") {
+    d.structure = analyzeStructure(buf, d.analysis, set.vocals);
+    lib.update(rec.id, { structure: d.structure });
+  }
+  renderStems(L, "Ready · saved stems", 1);
+}
+
+/** Full analysis of a file for the library (background "Analyse" and Automix queue). Returns the Automix profile. */
+async function analyzeForLibrary(rec: TrackRecord, file: File) {
+  const buf = await ensureMixer().ctx.decodeAudioData(await file.arrayBuffer());
+  const a = analyze(buf);
+  const key = detectKey(buf);
+  const st = analyzeStructure(buf, a, null);
+  lib.update(rec.id, { grid: gridOf(a), key, structure: st, analysisVersion: ANALYSIS_VERSION, duration: buf.duration });
+  return { name: rec.title || file.name.replace(/\.[a-z0-9]{2,5}$/i, ""), bpm: a.bpm, key, energy: st?.energy ?? 0.5, duration: buf.duration, groove: a.groove, genre: genreOf({ analysis: a, structure: st }) };
+}
+
+/** Automix profile straight from the library when the track was analysed before (no decoding). */
+async function profileForQueue(f: File) {
+  let rec: TrackRecord | undefined;
+  try { rec = lib.ready ? await lib.recordFor(f) : undefined; } catch { rec = undefined; }
+  if (rec && lib.hasCurrentAnalysis(rec) && rec.grid) {
+    const g = rec.grid;
+    const a = { groove: g.groove, bpm: g.bpm } as Analysis;
+    return { name: rec.title || f.name.replace(/\.[a-z0-9]{2,5}$/i, ""), bpm: g.bpm, key: rec.key, energy: rec.structure?.energy ?? 0.5, duration: g.duration, groove: g.groove, genre: genreOf({ analysis: a, structure: rec.structure }) };
+  }
+  if (rec) return analyzeForLibrary(rec, f);
+  return profileOf(f.name.replace(/\.[a-z0-9]{2,5}$/i, ""), await ensureMixer().ctx.decodeAudioData(await f.arrayBuffer()));
 }
 
 // ---------- stems ----------
@@ -368,7 +484,17 @@ async function startSplit(L: Label) {
     jobs[L] = null;
     d.setStems(set);
     if (d.analysis) d.structure = analyzeStructure(buf, d.analysis, set.vocals); // vocal stem makes verse/chorus detection reliable
-    renderStems(L, `Ready · ${separator.backend === "webgpu" ? "GPU" : separator.backend === "rough" ? "rough dev split" : "CPU"}`, 1);
+    const how = separator.backend === "webgpu" ? "GPU" : separator.backend === "rough" ? "rough dev split" : "CPU";
+    renderStems(L, `Ready · ${how}`, 1);
+    const rec = lib.get(libTrack[L]);
+    if (rec && separator.backend !== "rough") {
+      if (d.structure) lib.update(rec.id, { structure: d.structure });
+      // keep the stems next to the music so this track never needs separating again
+      renderStems(L, `Ready · ${how} · saving stems…`, 1);
+      lib.saveStems(rec, set, separator.backend)
+        .then((why) => { if (d.buffer === buf && !jobs[L]) renderStems(L, why ? `Ready · ${how} · not saved: ${why}` : `Ready · ${how} · saved for next time`, 1); })
+        .catch((err) => { console.error(err); if (d.buffer === buf && !jobs[L]) renderStems(L, `Ready · ${how} · could not save stems: ${(err as Error).message}`, 1); });
+    }
   } catch (e) {
     if (jobs[L] === job) jobs[L] = null;
     else if (d.buffer !== buf) return;
@@ -397,17 +523,19 @@ async function loadSong(L: Label, idx: number) {
 }
 
 // ---------- files ----------
-async function loadFile(L: Label, file: File) {
+async function loadFile(L: Label, file: File, known?: TrackRecord) {
   $(`${L}-title`).textContent = `Decoding ${file.name}…`;
   $(`${L}-artist`).textContent = "";
   try {
-    const [buf, meta] = await Promise.all([
+    const [buf, meta, rec] = await Promise.all([
       ensureMixer().ctx.decodeAudioData(await file.arrayBuffer()),
       readMeta(file, L),
+      known ? Promise.resolve(known) : lib.ready ? lib.recordFor(file).catch(() => undefined) : Promise.resolve(undefined),
     ]);
     const base = file.name.replace(/\.[a-z0-9]{2,5}$/i, "");
     const title = meta.title || base;
-    await loadBuffer(L, buf, title, meta.artist, meta.artUrl, true, meta.embedded ? "file" : "generated");
+    if (rec && !rec.folderId) lib.update(rec.id, { title, artist: meta.artist ?? "", duration: buf.duration });
+    await loadBuffer(L, buf, title, meta.artist, meta.artUrl, true, meta.embedded ? "file" : "generated", rec);
     if (!meta.embedded && spotify.isConnected()) {
       const cover = await spotify.findCover(title, meta.artist);
       if (cover && deckOf(L).buffer === buf) setMeta(L, title, meta.artist, cover, "spotify");
@@ -574,7 +702,7 @@ LABELS.forEach((L) => {
   document.querySelectorAll<HTMLElement>(`[data-deck="${L}"]`).forEach((el) => {
     if (el.closest("#veil")) return;
     el.addEventListener("dragover", (e) => { e.preventDefault(); });
-    el.addEventListener("drop", (e) => { e.preventDefault(); e.stopPropagation(); hideVeil(); loadFiles(L, [...(e.dataTransfer?.files ?? [])]); });
+    el.addEventListener("drop", (e) => { e.preventDefault(); e.stopPropagation(); hideVeil(); if (!dropLibraryTrack(L, e)) loadFiles(L, [...(e.dataTransfer?.files ?? [])]); });
   });
 
   // zoom
@@ -630,7 +758,15 @@ LABELS.forEach((L) => {
 // ---------- full-window drop veil ----------
 const veil = $("veil");
 let dragDepth = 0;
-const hasFiles = (e: DragEvent) => !!e.dataTransfer && [...e.dataTransfer.types].includes("Files");
+const hasFiles = (e: DragEvent) => !!e.dataTransfer && [...e.dataTransfer.types].some((t) => t === "Files" || t === TRACK_MIME);
+/** A row dragged out of the library onto a deck. */
+function dropLibraryTrack(L: Label, e: DragEvent): boolean {
+  const raw = e.dataTransfer?.getData(TRACK_MIME);
+  if (!raw) return false;
+  const ids = JSON.parse(raw) as string[];
+  if (ids[0]) void libApi.loadTrack(L, ids[0]).catch((err) => libUi.setNotice((err as Error).message));
+  return true;
+}
 function hideVeil() { dragDepth = 0; veil.classList.remove("show"); veil.querySelectorAll("div").forEach((x) => x.classList.remove("hot")); }
 window.addEventListener("dragenter", (e) => { if (!hasFiles(e)) return; e.preventDefault(); dragDepth++; veil.classList.add("show"); });
 window.addEventListener("dragleave", (e) => { if (!hasFiles(e)) return; dragDepth = Math.max(0, dragDepth - 1); if (dragDepth === 0) hideVeil(); });
@@ -643,7 +779,7 @@ veil.querySelectorAll<HTMLElement>("div[data-deck]").forEach((half) => {
     e.preventDefault(); e.stopPropagation();
     const L = half.dataset.deck as Label;
     hideVeil();
-    loadFiles(L, [...(e.dataTransfer?.files ?? [])]);
+    if (!dropLibraryTrack(L, e)) loadFiles(L, [...(e.dataTransfer?.files ?? [])]);
   });
 });
 
@@ -725,13 +861,42 @@ const amx = new AutomixUI({
   profile: deckProfile,
   loadFile: (l, f) => loadFile(l, f),
   loadSong: (l, i) => loadSong(l, i),
-  analyzeFile: async (f) => profileOf(f.name.replace(/\.[a-z0-9]{2,5}$/i, ""), await ensureMixer().ctx.decodeAudioData(await f.arrayBuffer())),
+  analyzeFile: (f) => profileForQueue(f),
   songInfo: async (i) => profileOf(SONG_TRACKS[i].name, (await songOf(i)).mix),
   songNames: SONG_TRACKS.map((t) => t.name),
   reflect: reflectDeck,
   coach: document.querySelector("header .hint") as HTMLElement,
 });
 $("amxBtn").onclick = () => amx.toggle();
+
+// ---------- library ----------
+const libApi = {
+  async loadTrack(L: Label, id: string) {
+    const rec = lib.get(id);
+    if (!rec) throw new Error("Track not found in the library");
+    const file = await lib.fileFor(rec);
+    if (!file) throw new Error(`"${rec.fileName}" was moved or deleted. Rescan its folder.`);
+    await loadFile(L, file, rec);
+  },
+  deckInfo(L: Label) {
+    if (!mixer) return null;
+    const d = deckOf(L);
+    return d.buffer ? { trackId: libTrack[L], title: d.title, bpm: d.analysis ? d.bpm : 0, key: d.key, playing: d.playing } : null;
+  },
+  referenceDeck(): Label | null {
+    if (!mixer) return null;
+    const playing = LABELS.filter((l) => deckOf(l).playing && deckOf(l).buffer);
+    if (playing.length === 1) return playing[0];
+    if (playing.length === 2) return lastStarted ?? "A";
+    return lastLoaded;
+  },
+  sendToQueue(files: File[]) { if (!amx.open) amx.toggle(); void amx.addFiles(files); },
+  async analyze(t: TrackRecord, file: File) { await analyzeForLibrary(t, file); },
+  busy() { return !!mixer && LABELS.some((l) => deckOf(l).playing); },
+};
+const libUi = new LibraryUI(lib, libApi, app, $("libBtn"));
+$("libBtn").onclick = () => libUi.toggle();
+void lib.init().catch((e) => { console.error(e); libUi.setNotice(`Library could not open: ${(e as Error).message}`); });
 
 initHelp($<HTMLInputElement>("helpMode"));
 
@@ -760,9 +925,22 @@ function frame(now: number) {
   last = now;
   const slow = now - lastSlow > 100; // text and button states update 10x a second; pictures every frame
   if (slow) lastSlow = now;
+  if (slow) libUi.tick();
   if (mixer) {
     mixer.tick();
     amx.tick(now);
+    LABELS.forEach((L) => {
+      const d = deckOf(L);
+      if (d.playing) {
+        playedSec[L] += dt;
+        if (!wasPlaying[L]) lastStarted = L;
+        // log to history once a track has really been played (not just previewed from the cue point)
+        const rec = lib.get(libTrack[L]);
+        if (rec && !logged[L] && playedSec[L] >= 20) { logged[L] = true; void lib.logPlay(rec, L); }
+      }
+      wasPlaying[L] = d.playing;
+      if (slow) persistDeck(L);
+    });
     LABELS.forEach((L) => {
       const d = deckOf(L);
       const mk: Mark[] = amx.marks(L);
@@ -832,5 +1010,6 @@ requestAnimationFrame(frame);
 
 (window as unknown as { __dj: unknown }).__dj = {
   get mixer() { return ensureMixer(); },
+  lib, libUi, libTrack,
   renderPractice, practiceBeatTimes, PRACTICE_TRACKS, separator, startSplit, loadFiles, recorder, jobs, detectKey, spotify, rampBeats, SONG_TRACKS, renderSong, analyze, analyzeStructure, amx, loadSong, planTransitions, kickEnvelope, deckProfile, harmonizeOrder,
 };

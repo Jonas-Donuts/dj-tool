@@ -18,6 +18,20 @@ Cross-Origin-Embedder-Policy: require-corp
 
 Open the printed address (**http://127.0.0.1:5173/**, not "localhost", so Spotify sign-in works) in Chrome or Edge, load a practice track on each deck (or drop in audio files you own), and press Play.
 
+## v0.9.0: music library
+
+Press **☰ LIBRARY** in the header. The library opens as a drawer under the decks (drag its top edge to resize).
+
+- **Linked music folders (Chrome / Edge).** Press **+ Add music folder** and pick the folder where you keep your music. The app scans it (sub-folders too) and reads titles, artists, genres, length and a small cover thumbnail. Audio is never copied into the browser: it is read from disk when you load a track. When you come back, Chrome may ask again for access: press **RECONNECT** (the LIBRARY button shows an orange dot when that is needed). ↻ rescans a folder for new, moved and missing files.
+- **Tracks are recognised by content**, not by name: renaming or moving a file inside a linked folder keeps its cues, tags and saved stems. Editing a file's tags changes its fingerprint, so it shows up as a new track.
+- **Saved analysis and cues.** BPM, beat grid (including your grid edits), key, sections, the cue point, the 8 hot cues and the last loop are saved per track. The next load skips beat, tempo and key detection; only the waveform is redrawn from the audio. **ANALYSE N NEW** works through tracks you have not loaded yet, one at a time, and pauses while a deck is playing.
+- **Saved stems.** After a split, the four stems are compressed (Opus 160 kb/s per stem, about 3-5 MB per minute of music for all four) and written to a hidden `.djtool/stems` folder inside the linked music folder. Loading the track again uses them straight away (a few seconds) instead of separating again. The codec delay is measured when saving and trimmed on load, so stems stay on the grid. Tracks dropped in from outside a linked folder still split, but their stems are not kept. **FORGET STEMS** in the track details deletes a track's stems file.
+- **Browse:** search (title, artist, album, genre, tags, comment, key), sortable columns, colour tags, 0-5 star rating, tags, comment, play count. A and B buttons on each row load it; double-click loads onto the free deck; drag a row onto a deck; ↑ ↓ to move, Shift+← / Shift+→ to load onto A / B.
+- **MIXES WITH** shows only tracks whose key is Camelot-compatible (same, ±1, or relative major/minor) and whose tempo is within 6% (half and double time count) of the deck you are mixing from.
+- **Crates** (nested), **smart crates** that fill themselves from rules (BPM range, key mixes with, genre, artist, title, tag, rating, added in the last N days, plays, colour), a **Prepare** list for tonight's tracks, and **History**: each session's played tracks (logged after 20 seconds of play), which you can save as a crate. Drag tracks onto a crate or Prepare in the sidebar, or use the track details bar.
+- **TO AUTOMIX** sends the tracks shown (or selected) to the Automix queue. Tracks already analysed join the queue instantly.
+- **Back up / Restore** saves the library (tags, cues, analysis, crates, history) to a JSON file and merges it back.
+
 ## v0.8.0: groove, tempo shifts, genre-aware blends, smarter queue
 
 - **Groove matching.** Every track gets a groove profile (swing of the off-beat 8ths, how many beats carry a kick, kick syncopation). The planner scores how well two tracks' drums fit. When they differ and stems exist, the new drums stay out until the blend midpoint, then swap with the old drums on the downbeat. Without stems the plan is penalised and warned.
@@ -117,17 +131,19 @@ The app plays files the user supplies (owned or licensed) and its own generated 
 
 ## Known limitations
 
-- Stems: the model output has not been tested end to end in the build environment (the model host was unreachable there). The worker, runtime, playback engine and controls are tested; the first real split should be tried on your machine. Separation takes time (see above) and stems are held in memory only (they are not saved between sessions).
+- Stems: the model output has not been tested end to end in the build environment (the model host was unreachable there). The worker, runtime, playback engine and controls are tested; the first real split should be tried on your machine. Separation takes time (see above). Stems are kept between sessions only for tracks in a linked music folder (see v0.9.0).
 - Stems come from a 44.1 kHz stereo model, so tracks are resampled for the split.
 - Key detection is about 70-80% accurate on real music (Krumhansl profiles); it is untested on real tracks here. Key lock is SoundTouch pitch correction and may sound slightly different at the extremes.
 - Spotify cover lookup is tested against a simulated Spotify only; the sandbox cannot reach Spotify. Spotify apps in development mode have usage limits.
 - Tested on synthetic tracks only for beat detection. Real music may need tracker tuning.
 - The downbeat is not detected automatically; use the "1" button.
 - FX are not tuned by ear.
+- Library: folder linking needs Chrome or Edge (File System Access API). Tested in headless Chromium with the browser's private file system standing in for a real folder, since the folder picker cannot be automated; try a real folder first. The first scan of a large library takes a while because every file's tags are read; rescans skip unchanged files.
+- Saved stems are written only if the folder was linked with write access. A read-only folder still plays, but stems are not kept.
 
 ## Roadmap
 
-1. Try stems with a real track; add stem caching, a progress estimate per device, and optional use of the drum stem to improve beat detection
+1. Try stems with a real track; add a progress estimate per device, and optional use of the drum stem to improve beat detection
 2. Web MIDI mapping for Pioneer DDJ controllers (jog, faders, EQ, pads, FX, stem buttons)
 3. Harmonic-mix hints from the Camelot key (compatible keys)
 4. 4-deck mode with a 4-channel mixer
