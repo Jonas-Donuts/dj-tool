@@ -2,7 +2,7 @@
 // scores the options (section fit, key, tempo, energy) and explains each choice.
 
 import { localBpm, type Analysis, type Groove } from "./analysis";
-import { camelot, type KeyInfo } from "./key";
+import { camelot, transposeKey, type KeyInfo } from "./key";
 import type { Section, SectionLabel, Structure } from "./sections";
 
 export type Style = "bass-swap" | "instrumental-layer" | "filter-echo" | "quick-cut" | "tempo-bridge";
@@ -41,6 +41,10 @@ export interface Plan {
   /** out-track time where the blend starts / ends (seconds), both on a bar line */
   outStart: number;
   outEnd: number;
+  /** incoming intro is shorter than the blend: loop its last `bars` bars (stems preferred) until `releaseBar`, then play on from `resumeAt` (verse start) */
+  introLoop?: { bars: number; releaseBar: number; resumeAt: number; loopStart: number } | null;
+  /** semitone shift applied to the incoming deck (key lock stays on) */
+  keyShift?: number;
   /** in-track time that plays at outStart + inDelay */
   inStart: number;
   /** seconds after outStart when the incoming track starts (0 for most styles) */
@@ -242,6 +246,9 @@ function vocalHandoff(so: Structure, si: Structure, outBar: number, inBar: numbe
   return { handoffBar: null, mutesIn: false, outMuteBar: null, clash: conflicts.length, inSings, conflicts: conflicts.length };
 }
 
+/** Hard rules from the user: a song plays at least a minute (intro + verse 1 + chorus) before a transition starts, never past 3:00, and pairs stay within 15 BPM. */
+export const MIN_PLAY = 60, MAX_PLAY = 180, MAX_BPM_GAP = 15;
+
 export function planTransitions(out: TrackProfile, inn: TrackProfile, opts: PlanOptions): Plan[] {
   const so = out.structure, si = inn.structure;
   if (!so || !si) return [];
@@ -250,22 +257,38 @@ export function planTransitions(out: TrackProfile, inn: TrackProfile, opts: Plan
   const outRate = opts.outRate ?? 1;
   const plans: Plan[] = [];
 
-  const key = keyCompat(out.key, inn.key);
+  // the new deck runs with key lock on, optionally shifted up to 2 semitones (SoundTouch) when that makes the keys compatible
+  let key = keyCompat(out.key, inn.key), keyShift = 0;
+  if (out.key && inn.key) {
+    let bestV = key.score;
+    for (const sh of [1, -1, 2, -2]) {
+      const k2 = keyCompat(out.key, transposeKey(inn.key, sh));
+      const v = k2.score - 0.05 * Math.abs(sh);
+      if (v > bestV + 0.05) { bestV = v; key = { score: k2.score, text: `${k2.text} (new track shifted ${sh > 0 ? "+" : ""}${sh} semitone${Math.abs(sh) > 1 ? "s" : ""} with key lock)` }; keyShift = sh; }
+    }
+  }
   const genre = resolveGenre(out, inn, opts.genre);
   const groove = grooveCompat(out.analysis.groove, inn.analysis.groove);
   const maxOutE = Math.max(...so.sections.map((s) => s.energy), 1e-6);
   const maxInE = Math.max(...si.sections.map((s) => s.energy), 1e-6);
 
+  // the outgoing track has to be heard first: at least MIN_PLAY seconds, and through its intro, verse 1 and the first chorus start
+  const firstChorus = so.sections.find((x) => x.label === "chorus");
+  const earliest = Math.max(MIN_PLAY, firstChorus ? firstChorus.start : 0);
+  const latest = Math.min(MAX_PLAY, out.duration - 1);
+
   const add = (style: Style, outSec: Section, outBar: number, bars: number, inSec: Section, inStart: number, inDelayBars: number, mode: TempoMode = "match") => {
     const outStart = so.barTimes[outBar];
     const outEnd = endOfBars(so, outBar, bars);
     if (outEnd === null || outStart < opts.now + minLead) return;
+    if (outStart < earliest || outEnd > latest) return;
     const beats = bars * 4;
     const inEnd = inStart + (outEnd - outStart + 0.0) / (outRate || 1);
     if (inEnd > inn.duration - 1) return;
 
     const targetBpm = bps(out.analysis, outStart) * 60 * outRate;
     const inBpm = localBpm(inn.analysis, inStart);
+    if (Math.abs(targetBpm - inBpm) > MAX_BPM_GAP) return;
     const matchRate = targetBpm / inBpm;
     const gap = Math.abs(matchRate - 1);
     let rate = matchRate;
@@ -284,7 +307,12 @@ export function planTransitions(out: TrackProfile, inn: TrackProfile, opts: Plan
     // one voice at a time
     const outBarIdx = outBar;
     const inBarIdx = barIndexAt(si, inStart);
-    const vh = vocalHandoff(so, si, outBarIdx, inBarIdx, bars, inDelayBars, inn.hasStems, out.hasStems, style === "quick-cut");
+    const inIntroBars = inSec.label === "intro" ? inSec.endBar - inSec.startBar : 0;
+    // intro shorter than the blend: loop its last bars (drums/bass/music from the stems) until the chorus ends, then the verse lands
+    const introLoop = style !== "quick-cut" && inSec.label === "intro" && inIntroBars >= 1 && inIntroBars < bars - inDelayBars
+      ? { bars: inIntroBars >= 4 ? 4 : inIntroBars >= 2 ? 2 : 1, releaseBar: bars, resumeAt: inSec.end, loopStart: 0 } : null;
+    if (introLoop) introLoop.loopStart = si.barTimes[inSec.endBar - introLoop.bars] ?? inSec.start;
+    const vh = vocalHandoff(so, si, outBarIdx, inBarIdx, introLoop ? Math.min(bars, Math.ceil(inIntroBars + inDelayBars)) : bars, inDelayBars, inn.hasStems, out.hasStems, style === "quick-cut");
     const warnings: string[] = [];
     const mutes = vh.mutesIn;
     let clash = vh.clash === 0 ? 1 : Math.max(0.12, 1 - 0.32 * vh.clash);
@@ -299,6 +327,11 @@ export function planTransitions(out: TrackProfile, inn: TrackProfile, opts: Plan
     // house style: bass swap and instrumental layering are the default choices; filter + echo is the safety net when keys clash
     const prior = (style === "filter-echo" ? (key.score < 0.5 ? 1.04 : 0.9) : style === "quick-cut" ? 0.93 : style === "instrumental-layer" ? 1.02 : style === "tempo-bridge" ? (gap > 0.06 ? 1.04 : 0.6) : 1) * GENRE_PRIOR[genre][style];
     let score = (0.32 * sec + 0.24 * key.score + 0.2 * ts + 0.14 * en + 0.1 * timeBias) * clash * prior;
+    // entering through the incoming intro over the outgoing chorus, with the verse landing as the chorus ends, is the preferred shape
+    const introOverChorus = inSec.label === "intro" && outSec.label === "chorus";
+    if (introOverChorus) score *= inIntroBars === bars ? 1.3 : introLoop ? 1.2 : 1.1;
+    if (introLoop && !inn.hasStems) score *= 0.94;
+    if (introLoop && bars - inIntroBars > 8) score *= 0.85; // a short loop stretched over a long blend gets repetitive
     if (cleanVoices) score += 0.04; // instrumental over instrumental needs no stem tricks
     else if (mutes || vh.outMuteBar !== null) score *= 0.97;
     if (bars < 2 || (bars < 4 && genre !== "pop" && style !== "quick-cut")) score *= 0.8;
@@ -317,6 +350,7 @@ export function planTransitions(out: TrackProfile, inn: TrackProfile, opts: Plan
     }
     const keyBridge = key.score < 0.5 && inn.hasStems && style !== "quick-cut";
     if (keyBridge) score *= 1.04; // drums-only bridge makes a clashing key workable
+    else if (key.score < 0.4 && style !== "quick-cut") score *= 0.7; // no shift fixes it and no stems to bridge it
     const outL = meanLoud(so, outBarIdx, bars), inL = meanLoud(si, inBarIdx, bars);
     const trimDb = outL > 0 && inL > 0 ? Math.max(-4, Math.min(4, 20 * Math.log10(outL / inL))) : 0;
 
@@ -335,14 +369,15 @@ export function planTransitions(out: TrackProfile, inn: TrackProfile, opts: Plan
     else if (mutes) reasons.push(`Incoming vocal is held back with the vocal stem and released on bar ${(vh.handoffBar ?? bars) + 1 > bars ? "after the blend" : (vh.handoffBar ?? 0) + 1} so only one voice is heard`);
     else if (vh.outMuteBar !== null) reasons.push(`The outgoing vocal is muted from bar ${vh.outMuteBar + 1} so the new voice can take over`);
     if (keyBridge) reasons.push("Keys clash: the new track enters as drums only (melody and vocal join once the old track is nearly gone)");
+    if (introOverChorus) reasons.push(introLoop ? `The new intro is only ${inIntroBars} bar${inIntroBars > 1 ? "s" : ""}: its last ${introLoop.bars} bar${introLoop.bars > 1 ? "s" : ""} loop under the chorus, then the verse lands on the downbeat as the chorus ends` : "The new intro plays under the old chorus and the new verse lands as the chorus ends");
     if (Math.abs(trimDb) >= 1) reasons.push(`Level match: new track ${trimDb > 0 ? "+" : ""}${trimDb.toFixed(1)} dB`);
     if (style === "bass-swap") reasons.push(`Bass swaps at beat ${beats / 2} of ${beats}, on a downbeat`);
-    if (mode === "match" && Math.abs(rate - 1) > 0.03) warnings.push("Noticeable tempo change; consider key lock on the new track.");
+    if (mode === "match" && Math.abs(rate - 1) > 0.03) reasons.push("Key lock keeps the new track in tune through the tempo change");
     if (key.score < 0.5) warnings.push("Keys clash: use a short blend or the filter + echo style.");
 
     plans.push({
       style, label: STYLE_INFO[style].label, outStart, outEnd, inStart, inDelay: inDelayBars * (outEnd - outStart) / bars, span01: inDelayBars / bars, beats,
-      outLabel: outSec.label, inLabel: inSec.label, rate, tempoDiffPct: mode === "match" ? (rate - 1) * 100 : 0, mutesIncomingVocal: mutes,
+      introLoop, keyShift, outLabel: outSec.label, inLabel: inSec.label, rate, tempoDiffPct: mode === "match" ? (rate - 1) * 100 : 0, mutesIncomingVocal: mutes,
       handoffBar: vh.handoffBar, outVocalMuteBar: vh.outMuteBar, keyBridge, trimDb, vocalClashBars: vh.clash,
       grooveScore: groove.score, drumHandoff, tempoMode: mode, outRateTarget, rampEndBar, genre,
       score, parts: { section: sec, key: key.score, tempo: ts, energy: en }, reasons, warnings,
@@ -350,39 +385,37 @@ export function planTransitions(out: TrackProfile, inn: TrackProfile, opts: Plan
   };
 
   const lens = (maxBars: number): number[] => {
-    const want = opts.beats ? [opts.beats / 4] : genre === "club" ? [16, 8, 4] : genre === "pop" ? [4, 2, 8] : [8, 4, 16];
+    const want = opts.beats ? [opts.beats / 4] : genre === "club" ? [16, 8, 4] : genre === "pop" ? [8, 4, 16] : [8, 4, 16];
     return want.filter((b) => b <= maxBars);
   };
   const echoLens = (): number[] => (opts.beats ? [opts.beats / 4] : genre === "pop" ? [2, 4] : [4]);
 
   const firstIntro = si.sections.find((s) => s.label === "intro") ?? si.sections[0];
   const earlyIn = si.sections.filter((s) => s.start < inn.duration * 0.6 && s.label !== "outro");
+  const introLen = firstIntro.endBar - firstIntro.startBar;
 
   for (const sec of so.sections) {
     const bars = sec.endBar - sec.startBar;
-    // bass swap: blend across the start of an outro / breakdown / drop
-    if (styles.includes("bass-swap") && ["outro", "breakdown", "drop"].includes(sec.label)) {
-      for (const L of lens(Math.min(16, bars))) add("bass-swap", sec, sec.startBar, L, firstIntro, firstIntro.start, 0);
-    }
-    // instrumental layer: begin at the start of a chorus
+    // instrumental layer / bass swap: the incoming INTRO rides over the outgoing CHORUS (or a drop/breakdown/outro); every 4-bar slot of the section is a candidate start
+    const slots = (L: number): number[] => { const r: number[] = []; for (let b = sec.startBar; b + L <= sec.endBar; b += 4) r.push(b); return r; };
     if (styles.includes("instrumental-layer") && sec.label === "chorus") {
-      for (const L of lens(Math.min(8, bars))) {
-        for (const s of earlyIn.filter((x) => ["intro", "drop", "breakdown", "verse"].includes(x.label))) add("instrumental-layer", sec, sec.startBar, L, s, s.start, 0);
+      const Ls = new Set(lens(Math.min(16, bars)));
+      if ([4, 8, 16].includes(introLen) && introLen <= bars) Ls.add(introLen);
+      for (const L of Ls) for (const b of slots(L)) {
+        // best when the blend ends where the chorus ends
+        for (const s of [firstIntro, ...earlyIn.filter((x) => x.label === "drop" || x.label === "verse")].slice(0, 3)) add("instrumental-layer", sec, b, L, s, s.start, 0);
       }
     }
-    // filter + echo: over the last bars of a section of at least 8 bars (and a tempo-reset variant when the tempos are far apart)
+    if (styles.includes("bass-swap") && ["outro", "breakdown", "drop", "chorus"].includes(sec.label)) {
+      for (const L of lens(Math.min(16, bars))) for (const b of slots(L)) add("bass-swap", sec, b, L, firstIntro, firstIntro.start, 0);
+    }
+    // filter + echo: over the last bars of a section of at least 8 bars; the old track leaves through the filter and echo while the new intro is already playing
     if (styles.includes("filter-echo") && bars >= 8) {
-      for (const L of echoLens()) for (const s of [firstIntro, ...earlyIn.filter((x) => x.label === "verse")].slice(0, 3)) {
-        add("filter-echo", sec, sec.endBar - L, L, s, s.start, 0);
-        add("filter-echo", sec, sec.endBar - L, L, s, s.start, Math.max(1, L - 1), "reset");
-      }
+      for (const L of echoLens()) for (const s of [firstIntro, ...earlyIn.filter((x) => x.label === "verse")].slice(0, 3)) add("filter-echo", sec, sec.endBar - L, L, s, s.start, 0);
     }
-    // quick cut: last 2 bars of a section, new track hits at the boundary (also as a tempo reset)
+    // quick cut: last 2 bars of a section, new track hits at the boundary and the old one rings out through its echo
     if (styles.includes("quick-cut") && bars >= 4 && sec.label !== "intro") {
-      for (const s of earlyIn.filter((x) => x.label === "drop" || x.label === "chorus").slice(0, 2)) {
-        add("quick-cut", sec, sec.endBar - 2, 2, s, s.start, 1);
-        add("quick-cut", sec, sec.endBar - 2, 2, s, s.start, 1, "reset");
-      }
+      for (const s of earlyIn.filter((x) => x.label === "drop" || x.label === "chorus").slice(0, 2)) add("quick-cut", sec, sec.endBar - 2, 2, s, s.start, 1);
     }
     // tempo bridge: inside a drum-free breakdown the old tempo glides to the new one, then the new track enters on a bar line
     if (styles.includes("tempo-bridge") && sec.label === "breakdown" && bars >= 8) {
@@ -412,6 +445,7 @@ export interface TrackMeta { bpm: number; key: KeyInfo | null; energy: number; g
 
 /** Cost of playing B after A (0 = seamless). Key, tempo, energy flow and groove. */
 export function pairCost(A: TrackMeta, B: TrackMeta): number {
+  if (Math.abs(B.bpm - A.bpm) > MAX_BPM_GAP) return 50 + Math.abs(B.bpm - A.bpm); // blocked pair: avoided whenever any alternative exists
   const tempo = Math.min(1, Math.abs(B.bpm / A.bpm - 1) / 0.08);
   const k = 1 - keyCompat(A.key, B.key).score;
   const e = Math.min(1, Math.max(0, B.energy - A.energy - 0.1) / 0.5) * 0.6 + Math.min(1, Math.max(0, A.energy - B.energy - 0.35) / 0.5) * 0.3;
@@ -420,11 +454,12 @@ export function pairCost(A: TrackMeta, B: TrackMeta): number {
 }
 
 /** Plain-language verdict for a neighbouring pair in the queue. */
-export function pairFit(A: TrackMeta, B: TrackMeta): { cost: number; label: "smooth" | "ok" | "rough"; text: string } {
+export function pairFit(A: TrackMeta, B: TrackMeta): { cost: number; label: "smooth" | "ok" | "rough" | "blocked"; text: string } {
   const cost = pairCost(A, B);
   const kc = keyCompat(A.key, B.key);
   const d = (B.bpm / A.bpm - 1) * 100;
   const gc = grooveCompat(A.groove, B.groove);
+  if (Math.abs(B.bpm - A.bpm) > MAX_BPM_GAP) return { cost, label: "blocked" as never, text: `${A.bpm.toFixed(0)} → ${B.bpm.toFixed(0)} BPM: ${Math.abs(B.bpm - A.bpm).toFixed(0)} BPM apart (max ${MAX_BPM_GAP})` };
   const bits = [A.key && B.key ? `${camelot(A.key)}→${camelot(B.key)}` : "key ?", `${d >= 0 ? "+" : ""}${d.toFixed(1)}% tempo`];
   if (kc.score < 0.5) bits.push("keys clash");
   if (Math.abs(d) > 6) bits.push("big tempo gap");
@@ -438,7 +473,7 @@ export function pairFit(A: TrackMeta, B: TrackMeta): { cost: number; label: "smo
 export function orderCost(tracks: TrackMeta[], order: number[]): number {
   if (order.length < 2) return 0;
   let t = 0;
-  for (let i = 1; i < order.length; i++) t += pairCost(tracks[order[i - 1]], tracks[order[i]]);
+  for (let i = 1; i < order.length; i++) t += Math.min(2.5, pairCost(tracks[order[i - 1]], tracks[order[i]])); // blocked pairs count as the worst case here so the flow score stays readable
   return t / (order.length - 1);
 }
 
@@ -473,15 +508,17 @@ export function fallbackPlan(out: TrackProfile, inn: TrackProfile, now: number, 
   const a = out.analysis, b = a.beats;
   const first = ((a.barOffset % 4) + 4) % 4;
   let k = -1;
-  for (let i = first; i + 16 < b.length; i += 4) if (b[i + 16] <= out.duration - 1 && b[i] > now + 4) k = i;
+  const lim = Math.min(MAX_PLAY, out.duration - 1);
+  for (let i = first; i + 16 < b.length; i += 4) if (b[i + 16] <= lim && b[i] >= MIN_PLAY && b[i] > now + 4) k = i;
   if (k < 0) return null;
   const ia = inn.analysis;
+  if (Math.abs(localBpm(a, b[k]) * outRate - localBpm(ia, ia.beats[((ia.barOffset % 4) + 4) % 4] ?? ia.firstBeat)) > MAX_BPM_GAP) return null;
   const inFirst = ia.beats[((ia.barOffset % 4) + 4) % 4] ?? ia.firstBeat;
   const target = localBpm(a, b[k]) * outRate;
   const rate = Math.max(0.85, Math.min(1.15, target / localBpm(ia, inFirst)));
   return {
     style: "filter-echo", label: STYLE_INFO["filter-echo"].label, outStart: b[k], outEnd: b[k + 16], inStart: inFirst, inDelay: 0, span01: 0, beats: 16,
-    outLabel: "?", inLabel: "?", rate, tempoDiffPct: (rate - 1) * 100, mutesIncomingVocal: false, handoffBar: null, outVocalMuteBar: null, keyBridge: false, trimDb: 0, vocalClashBars: 0, grooveScore: 1, drumHandoff: false, tempoMode: "match", outRateTarget: null, rampEndBar: null, genre: "open", score: 0.3,
+    introLoop: null, keyShift: 0, outLabel: "?", inLabel: "?", rate, tempoDiffPct: (rate - 1) * 100, mutesIncomingVocal: false, handoffBar: null, outVocalMuteBar: null, keyBridge: false, trimDb: 0, vocalClashBars: 0, grooveScore: 1, drumHandoff: false, tempoMode: "match", outRateTarget: null, rampEndBar: null, genre: "open", score: 0.3,
     parts: { section: 0.3, key: keyCompat(out.key, inn.key).score, tempo: tempoScore(rate), energy: 0.5 },
     reasons: ["Fallback blend over the last 4 bars (song sections were not detected)"], warnings: [],
   };

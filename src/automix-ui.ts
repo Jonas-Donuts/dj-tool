@@ -2,7 +2,7 @@
 
 import { Automix } from "./automix";
 import type { Deck, Mixer } from "./engine";
-import { fallbackPlan, GENRE_INFO, genreOf, harmonizeOrder, orderCost, pairFit, planTransitions, STYLE_INFO, topSuggestions, type Genre, type GenreChoice, type Plan, type Style, type TrackProfile } from "./mixplan";
+import { MAX_BPM_GAP, fallbackPlan, GENRE_INFO, genreOf, harmonizeOrder, orderCost, pairFit, planTransitions, STYLE_INFO, topSuggestions, type Genre, type GenreChoice, type Plan, type Style, type TrackProfile } from "./mixplan";
 import { analyze, type Groove } from "./analysis";
 import { camelot, detectKey, keyName, type KeyInfo } from "./key";
 import { analyzeStructure } from "./sections";
@@ -191,6 +191,10 @@ export class AutomixUI {
       this.queue = [...head, ...order.map((i) => rest[i]), ...tailAll.filter((q) => q.state !== "ready")];
       this.harmMsg = `${auto ? "Auto-harmonize: " : ""}Reordered ${moved} of ${rest.length} tracks. Flow ${smooth(cb).toFixed(1)} → ${smooth(ca).toFixed(1)} / 10 (key, tempo, groove and energy).${waiting ? ` ${waiting} still analysing.` : ""}`;
     }
+    const fin = this.queue.filter((q) => q.state === "ready");
+    const blocked: string[] = [];
+    for (let i = 1; i < fin.length; i++) if (Math.abs(fin[i].bpm - fin[i - 1].bpm) > MAX_BPM_GAP) blocked.push(`${fin[i - 1].bpm.toFixed(0)} → ${fin[i].bpm.toFixed(0)}: ${Math.abs(fin[i].bpm - fin[i - 1].bpm).toFixed(0)} BPM apart`);
+    if (blocked.length) this.harmMsg += ` Blocked (over ${MAX_BPM_GAP} BPM): ${blocked.join("; ")}.`;
     this.status = this.harmMsg;
     this.renderQueue(true);
   }
@@ -243,6 +247,12 @@ export class AutomixUI {
     if (!po.structure || !pi.structure) {
       const fb = fallbackPlan(po, pi, d.position, d.rate);
       this.plans = fb ? [fb] : []; this.sel = 0; this.pair = { out, inn };
+      return;
+    }
+    const gapBpm = Math.abs(po.analysis.bpm * d.rate - pi.analysis.bpm);
+    if (gapBpm > MAX_BPM_GAP) {
+      this.plans = []; this.pair = { out, inn };
+      this.status = `Blocked: ${(po.analysis.bpm * d.rate).toFixed(0)} → ${pi.analysis.bpm.toFixed(0)} BPM is ${gapBpm.toFixed(0)} BPM apart (max ${MAX_BPM_GAP}). Load a closer track on the other deck.`;
       return;
     }
     const all = planTransitions(po, pi, { now: d.position, outRate: d.rate, styles: [...this.styles], genre: this.genre, beats: this.beats === "auto" ? undefined : this.beats });
@@ -298,6 +308,20 @@ export class AutomixUI {
     if (!cur) return;
     const free: Label = cur === "A" ? "B" : "A";
     const next = this.qIndex + 1;
+    // 15 BPM rule: the next track must be within 15 BPM of the one playing. Pull a closer one forward, or stop at the end of this track.
+    const here = this.queue[this.qIndex];
+    if (here && next < this.queue.length && this.deckTrack[free] !== next && this.queue[next].state === "ready" && Math.abs(this.queue[next].bpm - here.bpm) > MAX_BPM_GAP) {
+      const alt = this.queue.findIndex((q, i) => i > next && q.state === "ready" && Math.abs(q.bpm - here.bpm) <= MAX_BPM_GAP);
+      if (alt > 0) {
+        const [m] = this.queue.splice(alt, 1);
+        this.queue.splice(next, 0, m);
+        this.harmMsg = `Skipped ahead: ${this.queue[next + 1].name} is ${Math.abs(this.queue[next + 1].bpm - here.bpm).toFixed(0)} BPM from ${here.name}; ${m.name} plays next instead.`;
+        this.renderQueue(true);
+      } else {
+        this.status = `Queue paused after this track: nothing left within ${MAX_BPM_GAP} BPM of ${here.bpm.toFixed(0)}`;
+        return;
+      }
+    }
     if (next < this.queue.length && this.queue[next].state === "ready" && this.deckTrack[free] !== next && !this.loading[free]) void this.loadItem(free, next);
   }
 
@@ -378,7 +402,7 @@ export class AutomixUI {
     const a = this.queue[i], b = this.queue[i + 1];
     if (!a || !b || a.state !== "ready" || b.state !== "ready") return "";
     const f = pairFit({ bpm: a.bpm, key: a.key, energy: a.energy, groove: a.groove }, { bpm: b.bpm, key: b.key, energy: b.energy, groove: b.groove });
-    return `<div class="qpair ${f.label}" title="How well the next track follows this one (key, tempo, groove, energy)"><i></i>${f.label === "smooth" ? "Smooth" : f.label === "ok" ? "Workable" : "Rough"} · ${esc(f.text)}</div>`;
+    return `<div class="qpair ${f.label}" title="How well the next track follows this one (key, tempo, groove, energy)"><i></i>${f.label === "smooth" ? "Smooth" : f.label === "ok" ? "Workable" : f.label === "blocked" ? "Blocked" : "Rough"} · ${esc(f.text)}</div>`;
   }
 
   private renderQueue(force: boolean) {
