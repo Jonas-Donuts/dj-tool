@@ -5,6 +5,8 @@ import type { Deck, Mixer } from "./engine";
 import type { Plan } from "./mixplan";
 import type { FxSlot, FxType } from "./fx";
 import type { StemName } from "./stems/protocol";
+import { measureLag } from "./beatlock";
+import { localBpm } from "./analysis";
 
 const clamp01 = (x: number) => Math.max(0, Math.min(1, x));
 /** 0 before a, 1 after b, smooth in between */
@@ -37,6 +39,14 @@ export class Automix {
   private outDrumsMuted = false;
   private outRate0 = 1;
   private inStarted = false;
+  /** Last live (audio-output) lag measurement in ms and how many corrections were applied this blend. */
+  liveLagMs: number | null = null;
+  liveFixes = 0;
+  private inT0 = 0;
+  private lastLock = 0;
+  private unsettled = 0;
+  private loopOn = false;
+  private loopDone = false;
   private fxSaved: FxSaved | null = null;
 
   constructor(mixer: Mixer) { this.mixer = mixer; }
@@ -55,7 +65,9 @@ export class Automix {
     this.vInMuted = false; this.vOutMuted = false; this.bridgeMuted = false; this.drumsHeld = false; this.outDrumsMuted = false;
     this.outRate0 = out.rate;
     if (plan.tempoMode === "ramp") { out.disableSync(); out.ramp = null; }
-    this.inStarted = false; this.progress = 0;
+    void this.mixer.ensureTaps();
+    this.liveLagMs = null; this.liveFixes = 0; this.lastLock = 0; this.unsettled = 0;
+    this.inStarted = false; this.loopOn = false; this.loopDone = false; this.progress = 0;
     this.mixer.setCrossfader(0.5);
     const slot = out.fx[0];
     this.fxSaved = { type: slot.type, amount: slot.amount, division: slot.division, on: slot.on };
@@ -66,8 +78,11 @@ export class Automix {
     inn.setTempoPercent((plan.rate - 1) * 100);
     inn.seek(plan.inStart);
     inn.setVolume(0);
+    // key lock keeps the pitch while the tempo moves; the planner may also ask for a semitone shift
+    if (Math.abs(plan.rate - 1) > 0.002 || plan.keyShift) void (async () => { try { await inn.setKeyLock(true); await inn.setPitchSemis(plan.keyShift ?? 0); } catch { /* SoundTouch unavailable: play unlocked */ } })();
     inn.setEq("low", KILL); inn.setEq("mid", 0); inn.setEq("high", 0);
     inn.setFilter(plan.style === "filter-echo" ? -0.85 : 0);
+    if (plan.introLoop && inn.stems && !plan.mutesIncomingVocal) { inn.setStemMuted("vocals" as StemName, true); this.vInMuted = true; }
     if (plan.mutesIncomingVocal && inn.stems) { inn.setStemMuted("vocals" as StemName, true); this.vInMuted = true; }
     if (plan.keyBridge && inn.stems) { inn.setStemMuted("vocals" as StemName, true); inn.setStemMuted("other" as StemName, true); this.bridgeMuted = true; this.vInMuted = true; }
     if (plan.drumHandoff && inn.stems) { inn.setStemMuted("drums" as StemName, true); this.drumsHeld = true; }
@@ -102,67 +117,69 @@ export class Automix {
       this.inStarted = true;
       if (plan.tempoMode === "ramp" && plan.outRateTarget !== null) out.setRate(plan.outRateTarget);
       inn.play();
+      this.inT0 = this.mixer.clock();
       if (plan.tempoMode !== "reset") {
         inn.enableSync(out);
         this.alignMs = inn.alignToAudio(out);
       }
     }
     this.apply(plan, p, out, inn);
+    this.liveLock(out, inn);
     if (p >= 1) this.finish();
   }
 
   private apply(plan: Plan, p: number, out: Deck, inn: Deck) {
     const slot: FxSlot = out.fx[0];
+    // Every transition is EQ- and filter-driven: the new deck is open from the start (bass killed, high-pass sweeping open) and the
+    // old deck leaves band by band. Faders never do the work, so there is no fade in/out and no dip. The old fader closes only once it is inaudible.
+    const closeOut = (from: number) => out.setVolume(this.vOut * (1 - ramp(p, from, 1)));
     switch (plan.style) {
-      case "bass-swap": {
-        inn.setVolume(this.vIn * Math.sin(ramp(p, 0, 0.25) * Math.PI / 2));
-        const swap = ramp(p, 0.5, 0.53);
-        inn.setEq("low", lerp(KILL, 0, swap));
-        out.setEq("low", lerp(0, KILL, swap));
-        out.setEq("mid", lerp(0, -10, ramp(p, 0.5, 1)));
-        out.setEq("high", lerp(0, KILL, ramp(p, 0.6, 1)));
-        out.setVolume(this.vOut * (1 - ramp(p, 0.78, 1)));
-        break;
-      }
+      case "bass-swap":
       case "instrumental-layer": {
-        inn.setVolume(this.vIn * Math.sin(ramp(p, 0, 0.3) * Math.PI / 2));
+        const layer = plan.style === "instrumental-layer";
+        inn.setVolume(this.vIn);
+        inn.setFilter(0.6 * (1 - ramp(p, 0, 0.5)));
         const swap = ramp(p, 0.5, 0.53);
         inn.setEq("low", lerp(KILL, 0, swap));
         out.setEq("low", lerp(0, KILL, swap));
-        out.setEq("mid", lerp(0, -8, ramp(p, 0.5, 1)));
-        out.setEq("high", lerp(0, -14, ramp(p, 0.4, 1)));
-        out.setVolume(this.vOut * (1 - ramp(p, 0.72, 1)));
+        out.setEq("mid", lerp(0, KILL, ramp(p, layer ? 0.55 : 0.5, 0.93)));
+        out.setEq("high", lerp(0, KILL, ramp(p, layer ? 0.5 : 0.6, 0.95)));
+        closeOut(0.97);
         break;
       }
       case "filter-echo": {
-        // reset variant: the new track lands at span01 on its own tempo, so the old one is gone just before; u re-times the new track's automation
-        const s0 = plan.tempoMode === "reset" ? plan.span01 : 0;
-        const u = clamp01((p - s0) / Math.max(0.01, 1 - s0));
-        out.setFilter(0.9 * ramp(p, 0, plan.tempoMode === "reset" ? s0 : 0.8));
+        out.setFilter(0.9 * ramp(p, 0, 0.8));
         if (p >= 0.3 && slot.type !== "echo") { slot.setType("echo"); slot.setDivision(1); slot.setOn(true); }
         if (slot.type === "echo") slot.setAmount(lerp(0.2, 0.7, ramp(p, 0.3, 0.9)));
-        out.setVolume(this.vOut * (1 - (plan.tempoMode === "reset" ? ramp(p, s0 - 0.1, s0 + 0.02) : ramp(p, 0.8, 1))));
-        inn.setVolume(p < s0 ? 0 : this.vIn * Math.sin(ramp(u, 0, 0.35) * Math.PI / 2));
-        inn.setEq("low", lerp(KILL, 0, ramp(u, 0.4, 0.6)));
-        inn.setFilter(lerp(-0.85, 0, ramp(u, 0, 0.6)));
+        inn.setVolume(this.vIn);
+        inn.setFilter(lerp(0.7, 0, ramp(p, 0, 0.6)));
+        inn.setEq("low", lerp(KILL, 0, ramp(p, 0.45, 0.6)));
+        // old track's bands go out at the end; the echo tail keeps ringing because the fader stays open
+        const k = ramp(p, 0.8, 0.95);
+        out.setEq("low", lerp(0, KILL, ramp(p, 0.45, 0.55)));
+        out.setEq("mid", lerp(0, KILL, k));
+        out.setEq("high", lerp(0, KILL, k));
         break;
       }
       case "quick-cut": {
         if (p >= 0.3 && slot.type !== "echo") { slot.setType("echo"); slot.setDivision(0.5); slot.setAmount(0.65); slot.setOn(true); }
         const cut = plan.span01 ?? 0.5;
         inn.setEq("low", p >= cut ? 0 : KILL);
-        inn.setVolume(p >= cut ? this.vIn : 0);
-        out.setVolume(this.vOut * (1 - (plan.tempoMode === "reset" ? ramp(p, cut - 0.05, cut + 0.08) : ramp(p, cut, Math.min(1, cut + 0.35)))));
+        inn.setVolume(this.vIn);
+        // the old track is cut with its EQ at the hit; its echo keeps ringing out under the new track
+        if (p >= cut) { out.setEq("low", KILL); out.setEq("mid", KILL); out.setEq("high", KILL); }
         break;
       }
       case "tempo-bridge": {
         const s0 = plan.span01;
-        inn.setVolume(p < s0 ? 0 : this.vIn * Math.sin(ramp(p, s0, s0 + 0.1) * Math.PI / 2));
+        inn.setVolume(p < s0 ? 0 : this.vIn);
+        inn.setFilter(0.5 * (1 - ramp(p, s0, s0 + 0.1)));
         const swap = ramp(p, s0 + 0.1, s0 + 0.13);
         inn.setEq("low", lerp(KILL, 0, swap));
         out.setEq("low", lerp(0, KILL, swap));
-        out.setEq("high", lerp(0, KILL, ramp(p, s0 + 0.13, 1)));
-        out.setVolume(this.vOut * (1 - ramp(p, 0.86, 1)));
+        out.setEq("mid", lerp(0, KILL, ramp(p, s0 + 0.13, 0.95)));
+        out.setEq("high", lerp(0, KILL, ramp(p, s0 + 0.13, 0.95)));
+        closeOut(0.97);
         break;
       }
     }
@@ -173,6 +190,7 @@ export class Automix {
   private voiceAndLanes(plan: Plan, p: number, out: Deck, inn: Deck) {
     const bars = plan.beats / 4;
     const barsEl = p * bars;
+    this.introLoopStep(plan, barsEl, out, inn);
     // drum hand-off: two different grooves never run together; at the midpoint the new drums replace the old ones on the downbeat
     if (plan.drumHandoff && p >= 0.5) {
       if (this.drumsHeld && inn.stems) { inn.setStemMuted("drums" as StemName, false); this.drumsHeld = false; }
@@ -196,12 +214,51 @@ export class Automix {
     if (plan.style !== "quick-cut") {
       const mp = plan.handoffBar !== null ? Math.max(0.15, Math.min(0.85, plan.handoffBar / bars)) : 0.5;
       inn.setEq("mid", lerp(-6, 0, ramp(p, mp - 0.08, mp + 0.1)));
-      out.setEq("mid", lerp(0, -10, ramp(p, mp, Math.min(1, mp + 0.4))));
     }
     // both faders up must not sound louder than one: shave the overlap by up to ~2 dB
-    const a = this.vIn > 0 ? inn.volume / this.vIn : 0, b = this.vOut > 0 ? out.volume / this.vOut : 0;
+    const a = this.vIn > 0 ? inn.volume / this.vIn : 0, b = clamp01(1 + out.eqDb.mid / 20) * (this.vOut > 0 ? out.volume / this.vOut : 0);
     const k = 1 - 0.2 * Math.min(1, a, b);
     inn.setVolume(inn.volume * k); out.setVolume(out.volume * k);
+  }
+
+  /**
+   * Beat lock from the real output: every few seconds, cross-correlate what both decks are actually sending out and feed the
+   * measured offset into the sync bias, so the smooth tempo nudge pulls the kicks together. Skipped in loops and when the
+   * correlation is not clear (sparse intros, breakdowns).
+   */
+  private liveLock(out: Deck, inn: Deck) {
+    if (!this.inStarted || !out.tap || !inn.tap || inn.loop || !inn.syncTo || !inn.analysis) return;
+    const t = this.mixer.clock();
+    // only measure once the sync nudge has settled for the whole window; otherwise the average includes the move itself and we would overshoot
+    const pe = inn.phaseErrorMs(out);
+    if (pe === null || Math.abs(pe) > 15) { this.unsettled = t; return; }
+    if (t - this.inT0 < 3.5 || t - this.unsettled < 3.3 || t - this.lastLock < 1.5) return;
+    this.lastLock = t;
+    const period = 60000 / Math.max(60, out.bpm);
+    const r = measureLag(out.tap, inn.tap, 3000, period);
+    if (!r || r.confidence < 4) return;
+    this.liveLagMs = r.lagMs;
+    if (Math.abs(r.lagMs) < 4) return;
+    inn.syncBias += ((Math.max(-120, Math.min(120, r.lagMs)) / 1000) * inn.rate) / (60 / localBpm(inn.analysis, inn.position));
+    this.liveFixes++;
+    this.unsettled = t;
+  }
+
+  /** Short intro: loop its last bars under the chorus (vocals held back), then release on the planned bar and drop onto the verse. */
+  private introLoopStep(plan: Plan, barsEl: number, out: Deck, inn: Deck) {
+    const L = plan.introLoop;
+    if (!L || this.loopDone) return;
+    if (!this.loopOn && inn.position >= L.loopStart - 0.001) {
+      inn.enterLoop(L.loopStart, L.resumeAt);
+      this.loopOn = true;
+    }
+    if (barsEl >= L.releaseBar - 1e-6) {
+      const barDur = (plan.outEnd - plan.outStart) / (plan.beats / 4);
+      const late = Math.max(0, out.position - (plan.outStart + L.releaseBar * barDur));
+      inn.exitLoop(false);
+      inn.seek(L.resumeAt + late * inn.rate);
+      this.loopDone = true;
+    }
   }
 
   private finish() {

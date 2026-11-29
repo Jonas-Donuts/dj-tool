@@ -11,7 +11,7 @@ import * as spotify from "./spotify";
 import { initHelp } from "./help";
 import { Recorder, recordingFileName, saveBlob } from "./recorder";
 import { shiftGrid, anchorGrid, scaleGrid, setDownbeat, analyze } from "./analysis";
-import { analyzeStructure } from "./sections";
+import { analyzeStructure, applyHeadings, relabelSection, SECTION_LABELS } from "./sections";
 import { FX_TYPES, FX_DIVISIONS, FxType } from "./fx";
 import { StemSeparator, StemStatus, StemJob } from "./stems/client";
 import { STEM_ORDER, STEM_LABEL, StemName } from "./stems/protocol";
@@ -622,10 +622,60 @@ LABELS.forEach((L) => {
     const r = over.getBoundingClientRect();
     d.seek(Math.max(0, Math.min(1, (e.clientX - r.left) / r.width)) * d.buffer.duration);
   };
-  over.addEventListener("pointerdown", (e) => { seeking = true; over.setPointerCapture(e.pointerId); seekTo(e); });
+  over.addEventListener("pointerdown", (e) => {
+    // clicking the coloured section strip along the bottom edits that section's label instead of seeking
+    const d = deckOf(L), r = over.getBoundingClientRect();
+    if (d.structure && d.buffer && e.clientY - r.top >= r.height - Math.min(12, r.height * 0.3) - 2) {
+      const t = ((e.clientX - r.left) / r.width) * d.buffer.duration;
+      const i = d.structure.sections.findIndex((x) => t >= x.start && t < x.end);
+      if (i >= 0) { openSectionMenu(L, i, e.clientX, e.clientY); return; }
+    }
+    seeking = true; over.setPointerCapture(e.pointerId); seekTo(e);
+  });
   over.addEventListener("pointermove", (e) => { if (seeking) seekTo(e); });
   over.addEventListener("pointerup", () => (seeking = false));
 });
+
+// ---------- section labels: click a section to relabel it, or paste headings ----------
+function closeSectionMenu() { document.getElementById("secMenu")?.remove(); }
+function openSectionMenu(L: Label, index: number, x: number, y: number) {
+  closeSectionMenu();
+  const d = deckOf(L), st = d.structure;
+  if (!st) return;
+  const sec = st.sections[index];
+  const m = document.createElement("div");
+  m.id = "secMenu"; m.className = "secmenu";
+  m.style.left = `${Math.min(x, window.innerWidth - 190)}px`; m.style.top = `${Math.max(8, y - 230)}px`;
+  m.innerHTML = `<div class="secmenu-h">Section ${index + 1} · bars ${sec.startBar + 1}–${sec.endBar}</div>` +
+    SECTION_LABELS.map((l) => `<button data-l="${l}" class="${l === sec.label ? "on" : ""}">${l[0].toUpperCase() + l.slice(1)}</button>`).join("") +
+    `<button data-paste="1" class="paste">Paste headings…</button>`;
+  m.onclick = (e) => {
+    const b = (e.target as HTMLElement).closest("button");
+    if (!b) return;
+    if (b.dataset.l) { relabelSection(st, index, b.dataset.l as never); closeSectionMenu(); }
+    else if (b.dataset.paste) { closeSectionMenu(); openHeadingsBox(L); }
+  };
+  document.body.appendChild(m);
+  setTimeout(() => window.addEventListener("pointerdown", function h(ev) { if (!(ev.target as HTMLElement).closest("#secMenu")) { closeSectionMenu(); window.removeEventListener("pointerdown", h); } }), 0);
+}
+function openHeadingsBox(L: Label) {
+  const d = deckOf(L);
+  if (!d.structure) return;
+  document.getElementById("secBox")?.remove();
+  const box = document.createElement("div");
+  box.id = "secBox"; box.className = "secbox";
+  box.innerHTML = `<div class="secbox-in"><h3>Section headings · Deck ${L}</h3>
+    <p>Paste only the tags from a lyrics page (for example <code>[Intro]</code> <code>[Verse 1]</code> <code>[Chorus]</code>). They are fitted to the song in order; Pre-Chorus counts as verse, Bridge as breakdown.</p>
+    <textarea placeholder="[Intro]\n[Verse 1]\n[Pre-Chorus]\n[Chorus]\n[Verse 2]\n[Chorus]\n[Bridge]\n[Chorus]\n[Outro]"></textarea>
+    <div class="secbox-msg"></div>
+    <div class="secbox-btns"><button class="go">Apply</button><button class="close">Close</button></div></div>`;
+  const ta = box.querySelector("textarea")!, msg = box.querySelector(".secbox-msg") as HTMLElement;
+  (box.querySelector(".go") as HTMLElement).onclick = () => { const r = applyHeadings(d.structure!, ta.value); msg.textContent = r.message; msg.className = "secbox-msg " + (r.ok ? "ok" : "bad"); };
+  (box.querySelector(".close") as HTMLElement).onclick = () => box.remove();
+  document.body.appendChild(box);
+  ta.focus();
+}
+(window as unknown as { __secTools: unknown }).__secTools = { applyHeadings, relabelSection };
 
 // ---------- full-window drop veil ----------
 const veil = $("veil");
@@ -717,7 +767,7 @@ window.addEventListener("keydown", async (e) => {
 // ---------- automix ----------
 function deckProfile(l: Label) {
   const d = deckOf(l);
-  return d.analysis && d.buffer ? { name: d.title, analysis: d.analysis, structure: d.structure, key: d.key, duration: d.buffer.duration, hasStems: d.stems !== null } : null;
+  return d.analysis && d.buffer ? { name: d.title, analysis: d.analysis, structure: d.structure, key: d.key ? transposeKey(d.key, d.keyShift) : null, duration: d.buffer.duration, hasStems: d.stems !== null } : null;
 }
 const amx = new AutomixUI({
   ensureMixer,

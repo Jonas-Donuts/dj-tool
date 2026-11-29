@@ -18,6 +18,16 @@ Cross-Origin-Embedder-Policy: require-corp
 
 Open the printed address (**http://127.0.0.1:5173/**, not "localhost", so Spotify sign-in works) in Chrome or Edge, load a practice track on each deck (or drop in audio files you own), and press Play.
 
+## v0.9.0: longer plays, intro-over-chorus entries, live beat lock, accurate sections
+
+- **Play time rules.** A transition never starts before 1:00 and never before the outgoing track has played its intro, verse 1 and reached its first chorus. A blend always ends by 3:00. Songs are never cut to a short snippet.
+- **Enter through the intro.** The preferred shape is the incoming intro layered over the outgoing chorus, with the new verse landing as the chorus ends. If the incoming intro is shorter than the blend, its last 1-4 bars are looped (stems: vocals muted, drums/bass/music loop) and released on the downbeat into the verse.
+- **No fades.** Every style is EQ and filter driven: the new deck is at full fader from the start with its bass killed and a high-pass sweep opening; the old deck leaves band by band and its fader only closes once it is inaudible. Quick cuts kill the old EQ so the echo tail rings out. The tempo-reset variants (they left a gap) are gone.
+- **15 BPM limit.** Planner, HARMONIZE and the queue refuse pairs more than 15 BPM apart. Chips show "Blocked · 135 → 95: 40 BPM apart", HARMONIZE lists blocked pairs, and queue auto-mix pulls a closer track forward (or pauses with a message).
+- **Key lock + key shift.** The incoming deck automatically runs with key lock when its tempo changes, and the planner may shift it by up to 2 semitones to make the keys compatible (the playing deck's effective key is used for the next plan).
+- **Live beat lock.** Each deck has a pre-EQ tap that records low-band onsets of what is actually coming out (including pitch-corrector latency). During a blend the two onset streams are cross-correlated every few seconds, once the sync nudge has settled, and the measured offset feeds the sync loop.
+- **Sections.** Verse/chorus now use repetition (sections with the same harmony bar for bar are the same part; the loudest repeating vocal part is the chorus). Click the coloured strip under a deck's overview to relabel a section, or choose "Paste headings…" and paste only the tags from a lyrics page ([Intro] [Verse 1] [Chorus] ...). They are fitted to the audio's boundaries (min 4 bars). Nothing is fetched from Genius.
+
 ## v0.8.0: groove, tempo shifts, genre-aware blends, smarter queue
 
 - **Groove matching.** Every track gets a groove profile (swing of the off-beat 8ths, how many beats carry a kick, kick syncopation). The planner scores how well two tracks' drums fit. When they differ and stems exist, the new drums stay out until the blend midpoint, then swap with the old drums on the downbeat. Without stems the plan is penalised and warned.

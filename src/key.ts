@@ -20,7 +20,7 @@ export const camelot = (k: { pc: number; minor: boolean }) => {
 /** The key you hear after the pitch moves by `semitones` (tempo change with key lock off). */
 export const transposeKey = (k: KeyInfo, semitones: number): KeyInfo => ({ ...k, pc: (((k.pc + semitones) % 12) + 12) % 12 });
 
-function fft(re: Float64Array, im: Float64Array) {
+export function fft(re: Float64Array, im: Float64Array) {
   const n = re.length;
   for (let i = 1, j = 0; i < n; i++) {
     let bit = n >> 1;

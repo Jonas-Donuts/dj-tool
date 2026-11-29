@@ -6,6 +6,7 @@ import { analyze, Analysis, beatPos, timeAtBeat, localBpm } from "./analysis";
 import { FxSlot } from "./fx";
 import type { StemSet } from "./stems/client";
 import { STEM_ORDER, StemName } from "./stems/protocol";
+import { BeatTap, registerBeatTap } from "./beatlock";
 
 export const HOT_CUE_COUNT = 8;
 const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
@@ -34,6 +35,13 @@ export class Mixer {
   ensureSoundTouch(): Promise<void> {
     if (!this.stReady) this.stReady = SoundTouchNode.register(this.ctx, soundtouchUrl).catch((e) => { this.stReady = null; throw e; });
     return this.stReady;
+  }
+
+  private tapsReady: Promise<void> | null = null;
+  /** Register the onset-tap worklet and attach a tap to every deck (idempotent). The beat lock only works once this resolves. */
+  ensureTaps(): Promise<void> {
+    if (!this.tapsReady) this.tapsReady = registerBeatTap(this.ctx).then(() => { this.decks.forEach((d) => d.attachTap()); }).catch(() => { this.tapsReady = null; });
+    return this.tapsReady;
   }
 
   setCrossfader(v: number) {
@@ -116,6 +124,9 @@ export class Deck {
   private keyIn: GainNode;
   private st: SoundTouchNode | null = null;
   private keyDelay: DelayNode;
+  /** pre-EQ point: what the deck outputs after key lock; the beat tap listens here */
+  private preEq: GainNode;
+  tap: BeatTap | null = null;
   keyLock = false;
   /** Current mixer settings (kept so automation and the on-screen controls can follow each other). */
   eqDb = { low: 0, mid: 0, high: 0 };
@@ -128,6 +139,8 @@ export class Deck {
   syncTo: Deck | null = null;
   /** Audio-measured beat offset (in beats) added to the grid phase when syncing; set by alignToAudio. */
   syncBias = 0;
+  /** semitones the pitch corrector shifts the key (only with key lock on) */
+  pitchSemis = 0;
   lastAlign: { ratio: number; hitsL: number; hitsM: number; lagMs: number } | null = null;
 
   private offset = 0; // track position at startedAt
@@ -145,8 +158,10 @@ export class Deck {
     this.fx = [new FxSlot(ctx), new FxSlot(ctx), new FxSlot(ctx)];
     this.keyIn = new GainNode(ctx, { gain: 1 });
     this.keyDelay = new DelayNode(ctx, { maxDelayTime: 0.5, delayTime: Mixer.KEY_LATENCY });
-    this.keyDelay.connect(this.low);
-    this.keyIn.connect(this.low);
+    this.preEq = new GainNode(ctx, { gain: 1 });
+    this.preEq.connect(this.low);
+    this.keyDelay.connect(this.preEq);
+    this.keyIn.connect(this.preEq);
     this.stemGains = {} as Record<StemName, GainNode>;
     for (const n of STEM_ORDER) {
       this.stemGains[n] = new GainNode(ctx, { gain: 1 });
@@ -184,6 +199,7 @@ export class Deck {
     this.offset = this.analysis.firstBeat;
     this.rate = 1;
     this.bend = 1;
+    this.pitchSemis = 0;
     this.ramp = null;
     this.applyKeyParams();
     this.hotCues = new Array(HOT_CUE_COUNT).fill(null);
@@ -320,7 +336,7 @@ export class Deck {
   private applyKeyParams() {
     if (!this.st) return;
     this.st.playbackRate.value = this.rate * this.bend;
-    this.st.pitch.value = 1;
+    this.st.pitch.value = Math.pow(2, this.pitchSemis / 12);
   }
 
   /** Switch key lock on/off. The first time, this loads the SoundTouch worklet. */
@@ -335,25 +351,34 @@ export class Deck {
     this.mixer.rerouteKey();
   }
 
+  /** Shift the key by whole semitones while the tempo stays (turns key lock on). */
+  async setPitchSemis(n: number) {
+    this.pitchSemis = n;
+    if (n !== 0 && !this.keyLock) await this.setKeyLock(true);
+    else this.applyKeyParams();
+  }
+
   /** Wire keyIn to the right path: SoundTouch (locked), a matching delay (another deck is locked), or straight through. */
   rerouteKey() {
     this.keyIn.disconnect();
     this.keyDelay.disconnect();
     this.st?.disconnect();
-    this.keyDelay.connect(this.low);
+    this.keyDelay.connect(this.preEq);
     if (this.keyLock && this.st) {
       this.keyIn.connect(this.st);
-      this.st.connect(this.low);
+      this.st.connect(this.preEq);
     } else if (this.mixer.anyKeyLock) {
       this.keyIn.connect(this.keyDelay);
     } else {
-      this.keyIn.connect(this.low);
+      this.keyIn.connect(this.preEq);
     }
   }
 
+  attachTap() { if (!this.tap) this.tap = new BeatTap(this.mixer.ctx, this.preEq); }
+
   /** Semitones the heard key is shifted from the original (0 when key lock is on). */
   get keyShift(): number {
-    return this.keyLock ? 0 : Math.round(12 * Math.log2(this.rate * this.bend));
+    return this.keyLock ? this.pitchSemis : Math.round(12 * Math.log2(this.rate * this.bend));
   }
 
   /**
@@ -504,7 +529,7 @@ export class Deck {
 
   // ---------- loops ----------
 
-  private enterLoop(start: number, end: number) {
+  enterLoop(start: number, end: number) {
     if (!this.buffer || end - start < 0.01) return;
     end = Math.min(end, this.buffer.duration);
     const pos = this.position;
