@@ -26,7 +26,9 @@ export class Mixer {
   }
 
   /** Seconds of delay SoundTouch adds. While any deck uses key lock, unlocked decks get the same delay so beats stay aligned. */
-  static readonly KEY_LATENCY = 0.127;
+  static readonly KEY_LATENCY = 0.032;
+  /** WSOLA windows for the key lock. SoundTouch's automatic windows are long (about 110 ms) and move sharp hits (hats, snares) by up to ~8 ms; these keep them within ~2-4 ms and cut the latency to about 30 ms (measured on real tracks at 0.92x to 1.08x). */
+  static readonly STRETCH = { sequenceMs: 30, seekWindowMs: 6, overlapMs: 8 } as const;
   get anyKeyLock(): boolean { return this.decks.some((d) => d.keyLock); }
   rerouteKey() { this.decks.forEach((d) => d.rerouteKey()); }
 
@@ -345,7 +347,7 @@ export class Deck {
     if (on === this.keyLock) return;
     if (on) {
       await this.mixer.ensureSoundTouch();
-      if (!this.st) this.st = new SoundTouchNode({ context: this.mixer.ctx });
+      if (!this.st) { this.st = new SoundTouchNode({ context: this.mixer.ctx }); this.st.setStretchParameters({ ...Mixer.STRETCH }); }
       this.applyKeyParams();
     }
     this.keyLock = on;

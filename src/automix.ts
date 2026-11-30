@@ -65,6 +65,8 @@ export class Automix {
     this.vInMuted = false; this.vOutMuted = false; this.bridgeMuted = false; this.drumsHeld = false; this.outDrumsMuted = false;
     this.outRate0 = out.rate;
     if (plan.tempoMode === "ramp") { out.disableSync(); out.ramp = null; }
+    // tempos meet in the middle: the playing deck glides before the blend, so it needs key lock too
+    if (plan.meet) { out.disableSync(); out.ramp = null; void out.setKeyLock(true).catch(() => { /* SoundTouch unavailable: the glide then also moves the pitch */ }); }
     void this.mixer.ensureTaps();
     this.liveLagMs = null; this.liveFixes = 0; this.lastLock = 0; this.unsettled = 0;
     this.inStarted = false; this.loopOn = false; this.loopDone = false; this.progress = 0;
@@ -102,7 +104,14 @@ export class Automix {
     const pos = out.position;
     const span = plan.outEnd - plan.outStart;
     if (this.state === "armed") {
+      const m = plan.meet;
+      if (m && out.analysis) {
+        const preSec = m.preBeats / (localBpm(out.analysis, plan.outStart) / 60);
+        const t0 = plan.outStart - preSec;
+        if (pos >= t0 && pos < plan.outStart) { const q = clamp01((pos - t0) / preSec); out.setRate(lerp(this.outRate0, m.outRate, q * q * (3 - 2 * q))); }
+      }
       if (pos < plan.outStart - 0.01) return;
+      if (m) out.setRate(m.outRate);
       this.state = "running";
     }
     const p = clamp01((pos - plan.outStart) / span);
@@ -279,7 +288,7 @@ export class Automix {
       out.setVolume(this.vOutBase);
       if (this.vOutMuted && out.stems) out.setStemMuted("vocals" as StemName, false);
       if (this.outDrumsMuted && out.stems) out.setStemMuted("drums" as StemName, false);
-      if (rampedOut) out.setRate(this.outRate0);
+      if (rampedOut || this.plan?.meet) out.setRate(this.outRate0);
       const slot = out.fx[0], s = this.fxSaved;
       if (s) { slot.setType(s.type); slot.setAmount(s.amount); slot.setDivision(s.division); slot.setOn(s.on); }
     }

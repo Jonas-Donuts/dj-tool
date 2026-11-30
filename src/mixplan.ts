@@ -79,6 +79,8 @@ export interface Plan {
   outRateTarget: number | null;
   /** blend-relative bar where the outgoing tempo glide is finished */
   rampEndBar: number | null;
+  /** tempos meet in the middle: the playing deck glides to `outRate` over the `preBeats` beats before the blend, so each song is stretched only about half the gap */
+  meet?: { outRate: number; preBeats: number; bpm: number } | null;
   genre: Genre;
   score: number;
   parts: { section: number; key: number; tempo: number; energy: number };
@@ -248,6 +250,9 @@ function vocalHandoff(so: Structure, si: Structure, outBar: number, inBar: numbe
 
 /** Hard rules from the user: a song plays at least a minute (intro + verse 1 + chorus) before a transition starts, never past 3:00, and pairs stay within 15 BPM. */
 export const MIN_PLAY = 60, MAX_PLAY = 180, MAX_BPM_GAP = 15;
+/** From this tempo gap (fraction) the two songs meet in the middle; the playing song glides this many beats before the blend. */
+export const MEET_FROM = 0.025;
+export const MEET_PRE_BEATS = 16;
 
 export function planTransitions(out: TrackProfile, inn: TrackProfile, opts: PlanOptions): Plan[] {
   const so = out.structure, si = inn.structure;
@@ -293,6 +298,19 @@ export function planTransitions(out: TrackProfile, inn: TrackProfile, opts: Plan
     const gap = Math.abs(matchRate - 1);
     let rate = matchRate;
     let ts = tempoScore(matchRate);
+    // Meet in the middle: stretching one song by the whole gap smears its hats and snares, so the playing song glides half of the way before the blend starts
+    let meet: Plan["meet"] = null;
+    if (mode === "match" && gap > MEET_FROM) {
+      const mid = Math.sqrt(targetBpm * inBpm);
+      const nativeBps = bps(out.analysis, outStart);
+      const preSec = MEET_PRE_BEATS / nativeBps;
+      const outTo = (outRate || 1) * (mid / targetBpm);
+      if (outStart - preSec >= opts.now + minLead && outTo >= 0.7 && outTo <= 1.4) {
+        meet = { outRate: outTo, preBeats: MEET_PRE_BEATS, bpm: mid };
+        rate = mid / inBpm;
+        ts = tempoScore(rate) * 0.97;
+      }
+    }
     let outRateTarget: number | null = null;
     let rampEndBar: number | null = null;
     if (mode === "reset") {
@@ -344,7 +362,7 @@ export function planTransitions(out: TrackProfile, inn: TrackProfile, opts: Plan
     const drumHandoff = grooveClash && inn.hasStems;
     score *= 1 - gw * rel * (1 - groove.score) * (drumHandoff ? 0.35 : 1);
 
-    if (mode === "match" && gap > 0.06 && (style === "bass-swap" || style === "instrumental-layer")) {
+    if (mode === "match" && Math.abs(rate - 1) > 0.06 && (style === "bass-swap" || style === "instrumental-layer")) {
       score *= 0.85;
       warnings.push("Big tempo gap for a long blend: a tempo bridge, echo out or quick cut hides the shift better.");
     }
@@ -357,7 +375,8 @@ export function planTransitions(out: TrackProfile, inn: TrackProfile, opts: Plan
     const reasons: string[] = [
       `Leave ${out.name} at bar ${outBar + 1} (${outSec.label}), enter the next track at its ${inSec.label}`,
       key.text,
-      mode === "match" ? `Tempo ${targetBpm.toFixed(1)} → ${inBpm.toFixed(1)} BPM (${rate >= 1 ? "+" : ""}${((rate - 1) * 100).toFixed(1)}% on the new track)`
+      mode === "match" && meet ? `Tempo ${targetBpm.toFixed(1)} → ${inBpm.toFixed(1)} BPM: they meet at ${meet.bpm.toFixed(1)} BPM. The playing song glides ${(((meet.outRate / (outRate || 1)) - 1) * 100).toFixed(1)}% over the ${meet.preBeats} beats before the blend and the new song is stretched ${((rate - 1) * 100).toFixed(1)}%, so neither is stretched far`
+        : mode === "match" ? `Tempo ${targetBpm.toFixed(1)} → ${inBpm.toFixed(1)} BPM (${rate >= 1 ? "+" : ""}${((rate - 1) * 100).toFixed(1)}% on the new track)`
         : mode === "reset" ? `Tempo reset: ${targetBpm.toFixed(1)} → ${inBpm.toFixed(1)} BPM. The old track clears out first, the new one lands on beat 1 at its own tempo`
         : `Tempo bridge: the old track glides ${targetBpm.toFixed(1)} → ${inBpm.toFixed(1)} BPM inside the breakdown, where there are no drums to reveal it`,
       groove.text,
@@ -379,7 +398,7 @@ export function planTransitions(out: TrackProfile, inn: TrackProfile, opts: Plan
       style, label: STYLE_INFO[style].label, outStart, outEnd, inStart, inDelay: inDelayBars * (outEnd - outStart) / bars, span01: inDelayBars / bars, beats,
       introLoop, keyShift, outLabel: outSec.label, inLabel: inSec.label, rate, tempoDiffPct: mode === "match" ? (rate - 1) * 100 : 0, mutesIncomingVocal: mutes,
       handoffBar: vh.handoffBar, outVocalMuteBar: vh.outMuteBar, keyBridge, trimDb, vocalClashBars: vh.clash,
-      grooveScore: groove.score, drumHandoff, tempoMode: mode, outRateTarget, rampEndBar, genre,
+      grooveScore: groove.score, drumHandoff, tempoMode: mode, outRateTarget, rampEndBar, meet, genre,
       score, parts: { section: sec, key: key.score, tempo: ts, energy: en }, reasons, warnings,
     });
   };
