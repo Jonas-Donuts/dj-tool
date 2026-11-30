@@ -462,12 +462,34 @@ export function analyze(buf: AudioBuffer): Analysis {
     let clearlyChanging = inliers < 0.8;
     if (combOk && (clearlyChanging || Math.abs(60 / slope - cs!.bpm) > 0.8)) {
       // the whole-track comb found one steady tempo: keep exactly that tempo and take the phase as the median offset of the tracked beats
-      slope = 60 / cs!.bpm;
-      const offs = times.map((v, i) => v - slope * i).sort((x, y) => x - y);
-      icpt = offs[Math.floor(offs.length / 2)];
-      clearlyChanging = false;
+      const s2 = 60 / cs!.bpm;
+      const offs = times.map((v, i) => v - s2 * i).sort((x, y) => x - y);
+      const i2 = offs[Math.floor(offs.length / 2)];
+      slope = s2; icpt = i2; clearlyChanging = false;
     }
     if (!clearlyChanging) {
+      // Like Serato's grid anchor: slide the whole fixed grid so its beats sit on the kick transients (low-band onsets).
+      // Scan +-110 ms in 1 ms steps and keep the shift with the strongest summed onset under the beats.
+      {
+        const sc = (d: number) => {
+          let tot = 0;
+          const nb = Math.min(n, Math.floor((duration - icpt) / slope));
+          for (let i = 0; i < nb; i++) {
+            const f = (icpt + d + slope * i) * envRate;
+            const f0 = Math.floor(f), fr = f - f0;
+            if (f0 < 1 || f0 + 2 >= oLow.length) continue;
+            // interpolated onset, widened by one frame either side so a 5 ms frame grid does not quantise the score
+            tot += (1 - fr) * oLow[f0] + fr * oLow[f0 + 1] + 0.5 * (oLow[f0 - 1] + oLow[f0 + 2]) * 0.5;
+          }
+          return tot;
+        };
+        let bestD = 0, bestS = -1;
+        for (let ms = -110; ms <= 110; ms++) {
+          const v = sc(ms / 1000);
+          if (v > bestS) { bestS = v; bestD = ms / 1000; }
+        }
+        icpt += bestD;
+      }
       const count = Math.ceil((duration - icpt) / slope) + 1;
       beats = new Float64Array(Math.max(count, 2));
       for (let i = 0; i < beats.length; i++) beats[i] = icpt + slope * i;
