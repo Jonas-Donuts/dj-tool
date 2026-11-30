@@ -252,12 +252,23 @@ function combScan(onset: Float32Array, envRate: number): { bpm: number; ratio: n
   for (let b = 70; b <= 180; b += 0.1) qs.push({ bpm: b, q: quality(b, 1) });
   // prominence: how far a tempo stands above its own surroundings (1-2 BPM either side). A constant-tempo track has a very narrow peak.
   const at = (i: number) => qs[Math.max(0, Math.min(qs.length - 1, i))].q;
-  let top = qs[0], topProm = 0;
-  for (let i = 0; i < qs.length; i++) {
-    const side = (at(i - 20) + at(i - 15) + at(i + 15) + at(i + 20)) / 4;
-    const prom = qs[i].q / Math.max(side, 1e-9);
-    if (prom > topProm) { topProm = prom; top = qs[i]; }
+  const proms = qs.map((x, i) => ({ bpm: x.bpm, q: x.q, prom: x.q / Math.max((at(i - 20) + at(i - 15) + at(i + 15) + at(i + 20)) / 4, 1e-9) }));
+  const ranked = [...proms].sort((x, y) => y.prom - x.prom).filter((r, i, arr) => arr.slice(0, i).every((o) => Math.abs(o.bpm - r.bpm) > 2));
+  const strong = ranked.filter((r) => r.prom >= 0.92 * ranked[0].prom).slice(0, 8);
+  // A bar-long pattern also makes peaks at 3x, 5x ... its length (for example 97.5, 130 and 162.5 BPM from one 32.5 BPM bar rate).
+  // Prefer the strong peak that reads as 4 beats per bar and is backed by the most other peaks on that same grid.
+  let top = strong[0], bestSupport = 0;
+  for (const c of strong) {
+    const f0 = c.bpm / 4;
+    let support = 0;
+    for (const o of strong) {
+      if (o === c) continue;
+      const m = o.bpm / f0;
+      if ([2, 3, 5, 6, 8].some((k) => Math.abs(m - k) / k < 0.007)) support++;
+    }
+    if (support > bestSupport) { bestSupport = support; top = c; }
   }
+  const topProm = top.prom;
   let rb = top.bpm, rq = top.q;
   for (let b = top.bpm - 0.3; b <= top.bpm + 0.3; b += 0.02) { const q = quality(b, 0.5); if (q > rq) { rq = q; rb = b; } }
   void mean;

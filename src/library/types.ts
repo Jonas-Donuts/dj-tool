@@ -7,7 +7,7 @@ import type { KeyInfo } from "../key";
 import type { Structure } from "../sections";
 
 /** Bump when the analysers change enough that saved results should be redone. */
-export const ANALYSIS_VERSION = 1;
+export const ANALYSIS_VERSION = 2;
 
 export interface SavedLoop { start: number; end: number }
 
