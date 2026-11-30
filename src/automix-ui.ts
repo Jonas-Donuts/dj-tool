@@ -7,6 +7,7 @@ import { MAX_BPM_GAP, fallbackPlan, GENRE_INFO, genreOf, harmonizeOrder, orderCo
 import { analyze, type Groove } from "./analysis";
 import { camelot, detectKey, keyName, type KeyInfo } from "./key";
 import { analyzeStructure } from "./sections";
+import { TransitionLog, FEEDBACK_TAGS, type FeedbackTag } from "./translog";
 import type { Mark } from "./waveform";
 
 type Label = "A" | "B";
@@ -67,6 +68,7 @@ export class AutomixUI {
   private lastPlan = 0;
   private sig = "";
   private qSig = "";
+  readonly log = new TransitionLog();
 
   constructor(api: AutomixApi) {
     this.api = api;
@@ -95,6 +97,10 @@ export class AutomixUI {
           <div id="amxPlans" class="amx-plans"></div>
         </div>
         <div class="amx-sec">
+          <div class="amx-title">TRANSITION LOG <span class="mini">your feedback, saved with every detail of the blend</span></div>
+          <div id="amxLog" class="amx-log"></div>
+        </div>
+        <div class="amx-sec">
           <div class="amx-title">QUEUE <span class="mini">drop files here or use ADD</span></div>
           <div class="amx-row">
             <button class="small" id="qAdd" title="Add audio files to the queue">+ ADD FILES</button>
@@ -111,6 +117,8 @@ export class AutomixUI {
       </div>`;
     document.body.appendChild(this.el);
     this.wire();
+    this.log.onChange = () => this.renderLog();
+    this.renderLog();
   }
 
   private $ = <T extends HTMLElement>(id: string) => this.el.querySelector(`#${id}`) as T;
@@ -272,6 +280,7 @@ export class AutomixUI {
     if (!this.pair) return;
     this.automix.rampBackBeats = this.rampBack;
     this.automix.arm(plan, this.api.deckOf(this.pair.out), this.api.deckOf(this.pair.inn));
+    this.log.begin(plan, this.api.deckOf(this.pair.out), this.api.deckOf(this.pair.inn));
     this.status = `Armed: ${plan.label}, starts at ${fmt(plan.outStart)}`;
   }
 
@@ -290,6 +299,7 @@ export class AutomixUI {
   /** Called from the render loop (cheap; heavier work is throttled). */
   tick(now: number) {
     const m = this.api;
+    this.log.tick(this.automix, now);
     // lazily create the executor once the audio engine exists
     if (this.automix?.active) {
       this.automix.tick();
@@ -373,6 +383,36 @@ export class AutomixUI {
     }
     this.renderPlans();
     this.renderQueue(false);
+  }
+
+  private renderLog() {
+    const box = this.$("amxLog");
+    if (!box) return;
+    const e = this.log.latest();
+    if (!e) { box.innerHTML = `<div class="muted">Run a transition and it is recorded here. Rate it, tag what you heard, then copy or download the report to send.</div>`; return; }
+    const p = e.plan as Plan;
+    const running = this.log.current === e;
+    const fb = e.feedback;
+    box.innerHTML = `
+      <div class="log-line"><b>#${e.id}</b> ${esc(e.out.title)} → ${esc(e.inn.title)}<br><span class="mini">${esc(p.label)} · ${esc(e.result.outcome)}${e.result.maxPhaseErrMs !== null ? ` · beat error median ${e.result.medianPhaseErrMs} ms, worst ${e.result.maxPhaseErrMs} ms` : ""}${e.flags.length ? ` · ${e.flags.length} flag${e.flags.length > 1 ? "s" : ""}` : ""}</span></div>
+      <div class="amx-row"><button class="small flag" id="logFlag" ${running ? "" : "disabled"} title="While a blend plays: press when you hear something wrong. The moment is saved.">FLAG THIS MOMENT</button>
+        ${(["good", "ok", "bad"] as const).map((r) => `<button class="small rate ${fb.rating === r ? "on" : ""}" data-rate="${r}">${r.toUpperCase()}</button>`).join("")}</div>
+      <div class="log-tags">${FEEDBACK_TAGS.map(([k, label]) => `<label class="${fb.tags.includes(k) ? "on" : ""}"><input type="checkbox" data-tag="${k}" ${fb.tags.includes(k) ? "checked" : ""} /> ${esc(label)}</label>`).join("")}</div>
+      <textarea id="logNotes" rows="2" placeholder="What did you hear? (for example: at 1:32 the kick sat on the snare)">${esc(fb.notes)}</textarea>
+      <div class="amx-row"><button class="small" id="logCopy" title="Copy the latest transition as JSON">COPY LAST</button><button class="small" id="logCopyAll" title="Copy every saved transition as JSON">COPY ALL</button><button class="small" id="logDl" title="Download every saved transition as a .json file">DOWNLOAD</button><button class="small" id="logClear" title="Delete the saved log">CLEAR</button><span class="mini" id="logMsg">${this.log.entries.length} saved</span></div>`;
+    const msg = (t: string) => { this.$("logMsg").textContent = t; };
+    this.$("logFlag").onclick = () => msg(this.log.flag() ? "Moment flagged" : "No blend is running");
+    box.querySelectorAll<HTMLElement>("[data-rate]").forEach((b) => (b.onclick = () => this.log.rate(e, b.dataset.rate as "good" | "ok" | "bad")));
+    box.querySelectorAll<HTMLInputElement>("[data-tag]").forEach((c) => (c.onchange = () => { this.log.toggleTag(e, c.dataset.tag as FeedbackTag); }));
+    this.$<HTMLTextAreaElement>("logNotes").oninput = (ev) => this.log.setNotes(e, (ev.target as HTMLTextAreaElement).value);
+    const copy = async (all: boolean) => { try { await navigator.clipboard.writeText(this.log.report(!all)); msg(all ? "Copied all" : "Copied last"); } catch { msg("Copy blocked: use DOWNLOAD"); } };
+    this.$("logCopy").onclick = () => void copy(false);
+    this.$("logCopyAll").onclick = () => void copy(true);
+    this.$("logDl").onclick = () => {
+      const url = URL.createObjectURL(new Blob([this.log.report(false)], { type: "application/json" }));
+      const a = document.createElement("a"); a.href = url; a.download = `djtool-transitions-${new Date().toISOString().slice(0, 16).replace(/[:T]/g, "-")}.json`; a.click(); URL.revokeObjectURL(url); msg("Downloaded");
+    };
+    this.$("logClear").onclick = () => this.log.clear();
   }
 
   /** Bar 1 is only a guess on a deck the user has not marked: kicks can land on snares if the guess is wrong. */
