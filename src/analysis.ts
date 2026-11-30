@@ -187,6 +187,56 @@ export function setDownbeat(a: Analysis, t: number) {
   a.barOffset = ((i % 4) + 4) % 4;
 }
 
+/**
+ * Which of the four beat phases is beat 1 of the bar? Three cues, all measured on the beats of the grid:
+ * kick weight (beat 1, and less so 3), snare/clap weight on the backbeat (2 and 4), and the energy change that
+ * happens across a bar line (new bar / new phrase). Returns the beat index (mod 4) of the downbeat.
+ */
+export function detectDownbeat(a: Analysis, oLow: Float32Array, oAll: Float32Array, envRate: number): number {
+  const b = a.beats;
+  const n = b.length;
+  if (n < 16) return 0;
+  let mxL = 1e-9, mxA = 1e-9;
+  for (let f = 0; f < oLow.length; f++) { if (oLow[f] > mxL) mxL = oLow[f]; if (oAll[f] > mxA) mxA = oAll[f]; }
+  const win = (o: Float32Array, t: number, mx: number) => {
+    const c = Math.round(t * envRate);
+    let m = 0;
+    for (let f = Math.max(0, c - 3); f <= Math.min(o.length - 1, c + 3); f++) if (o[f] > m) m = o[f];
+    return m / mx;
+  };
+  const K = [0, 0, 0, 0], S = [0, 0, 0, 0], N = [0, 0, 0, 0], cnt = [0, 0, 0, 0];
+  const R = a.binRate;
+  const energy = (t0: number, t1: number) => {
+    const i0 = Math.max(0, Math.floor(t0 * R)), i1 = Math.min(a.peaks.length, Math.max(i0 + 1, Math.floor(t1 * R)));
+    let e = 0;
+    for (let j = i0; j < i1; j++) e += a.peaks[j] + a.low[j];
+    return e / Math.max(1, i1 - i0);
+  };
+  for (let i = 4; i < n - 4; i++) {
+    const k = i % 4, t = b[i];
+    const kick = win(oLow, t, mxL);
+    // snare / clap: full-band onset that is NOT low-band energy
+    const snare = Math.max(0, win(oAll, t, mxA) - 0.8 * kick);
+    K[k] += kick; S[k] += snare;
+    const before = energy(b[i - 4], t), after = energy(t, b[i + 4]);
+    N[k] += Math.abs(after - before) / (after + before + 1e-9);
+    cnt[k]++;
+  }
+  for (let k = 0; k < 4; k++) { const c = Math.max(1, cnt[k]); K[k] /= c; S[k] /= c; N[k] /= c; }
+  const norm = (v: number[]) => { const m = (v[0] + v[1] + v[2] + v[3]) / 4 || 1; return v.map((x) => x / m); };
+  const Kn = norm(K), Sn = norm(S), Nn = norm(N);
+  let best = 0, bestScore = -Infinity;
+  for (let d = 0; d < 4; d++) {
+    const d1 = (d + 1) % 4, d2 = (d + 2) % 4, d3 = (d + 3) % 4;
+    const kick = Kn[d] + 0.5 * Kn[d2] - 0.5 * (Kn[d1] + Kn[d3]);
+    const snare = 0.5 * (Sn[d1] + Sn[d3]) - 0.5 * (Sn[d] + Sn[d2]);
+    const nov = Nn[d] - 0.25 * (Nn[d1] + Nn[d2] + Nn[d3]);
+    const score = 1.0 * kick + 0.8 * snare + 1.2 * nov;
+    if (score > bestScore) { bestScore = score; best = d; }
+  }
+  return best;
+}
+
 // ---------- groove ----------
 
 function computeGroove(oLow: Float32Array, oAll: Float32Array, beats: Float64Array, envRate: number): Groove {
@@ -510,6 +560,7 @@ export function analyze(buf: AudioBuffer): Analysis {
   };
   refresh(a);
   normalizeTempo(a);
+  a.barOffset = detectDownbeat(a, oLow, oAll, envRate);
   a.groove = computeGroove(oLow, oAll, a.beats, envRate);
   return a;
 }

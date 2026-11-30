@@ -391,7 +391,6 @@ export function planTransitions(out: TrackProfile, inn: TrackProfile, opts: Plan
   const echoLens = (): number[] => (opts.beats ? [opts.beats / 4] : genre === "pop" ? [2, 4] : [4]);
 
   const firstIntro = si.sections.find((s) => s.label === "intro") ?? si.sections[0];
-  const earlyIn = si.sections.filter((s) => s.start < inn.duration * 0.6 && s.label !== "outro");
   const introLen = firstIntro.endBar - firstIntro.startBar;
 
   for (const sec of so.sections) {
@@ -403,7 +402,7 @@ export function planTransitions(out: TrackProfile, inn: TrackProfile, opts: Plan
       if ([4, 8, 16].includes(introLen) && introLen <= bars) Ls.add(introLen);
       for (const L of Ls) for (const b of slots(L)) {
         // best when the blend ends where the chorus ends
-        for (const s of [firstIntro, ...earlyIn.filter((x) => x.label === "drop" || x.label === "verse")].slice(0, 3)) add("instrumental-layer", sec, b, L, s, s.start, 0);
+        add("instrumental-layer", sec, b, L, firstIntro, firstIntro.start, 0);
       }
     }
     if (styles.includes("bass-swap") && ["outro", "breakdown", "drop", "chorus"].includes(sec.label)) {
@@ -411,15 +410,15 @@ export function planTransitions(out: TrackProfile, inn: TrackProfile, opts: Plan
     }
     // filter + echo: over the last bars of a section of at least 8 bars; the old track leaves through the filter and echo while the new intro is already playing
     if (styles.includes("filter-echo") && bars >= 8) {
-      for (const L of echoLens()) for (const s of [firstIntro, ...earlyIn.filter((x) => x.label === "verse")].slice(0, 3)) add("filter-echo", sec, sec.endBar - L, L, s, s.start, 0);
+      for (const L of echoLens()) add("filter-echo", sec, sec.endBar - L, L, firstIntro, firstIntro.start, 0);
     }
     // quick cut: last 2 bars of a section, new track hits at the boundary and the old one rings out through its echo
     if (styles.includes("quick-cut") && bars >= 4 && sec.label !== "intro") {
-      for (const s of earlyIn.filter((x) => x.label === "drop" || x.label === "chorus").slice(0, 2)) add("quick-cut", sec, sec.endBar - 2, 2, s, s.start, 1);
+      add("quick-cut", sec, sec.endBar - 2, 2, firstIntro, firstIntro.start, 1);
     }
     // tempo bridge: inside a drum-free breakdown the old tempo glides to the new one, then the new track enters on a bar line
     if (styles.includes("tempo-bridge") && sec.label === "breakdown" && bars >= 8) {
-      for (const s of [firstIntro, ...earlyIn.filter((x) => x.label === "drop")].slice(0, 3)) add("tempo-bridge", sec, sec.startBar, 8, s, s.start, 5, "ramp");
+      add("tempo-bridge", sec, sec.startBar, 8, firstIntro, firstIntro.start, 5, "ramp");
     }
   }
 
