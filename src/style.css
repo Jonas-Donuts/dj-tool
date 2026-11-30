@@ -468,3 +468,7 @@ button.rec.on { border-color: #ff4d4d; color: #ff4d4d; }
 .mom .mt { font-variant-numeric: tabular-nums; }
 .mmeta { color: var(--muted); }
 .mom .log-tags label { cursor: pointer; }
+
+.play-btn.armed { animation: armed .35s steps(2) infinite; }
+@keyframes armed { 50% { background: #7a5a12; color: #fff; } }
+.bend .small.on { background: #1f4f7a; color: #fff; }

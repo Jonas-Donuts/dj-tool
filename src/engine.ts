@@ -126,6 +126,8 @@ export class Deck {
   playing = false;
   rate = 1; // playback rate (1 = original tempo)
   bend = 1; // temporary jog / pitch-bend multiplier
+  /** PLAY waits for the other deck's beat, so a late or early click still lands on the grid. */
+  quantize = (() => { try { return localStorage.getItem("djtool.quant") !== "0"; } catch { return true; } })();
   cuePoint = 0;
   hotCues: (number | null)[] = new Array(HOT_CUE_COUNT).fill(null);
 
@@ -234,7 +236,7 @@ export class Deck {
   get position(): number {
     if (!this.buffer) return 0;
     if (!this.playing) return this.offset;
-    let t = this.offset + (this.mixer.clock() - this.startedAt) * this.rate * this.bend;
+    let t = this.offset + Math.max(0, this.mixer.clock() - this.startedAt) * this.rate * this.bend;
     if (this.loop) {
       const { start, end } = this.loop;
       if (t >= end) t = start + ((t - start) % (end - start));
@@ -253,7 +255,7 @@ export class Deck {
     return this.stems !== null && this.stemsOn;
   }
 
-  private startSource(at: number) {
+  private startSource(at: number, delay = 0) {
     at = Math.max(0, at);
     if (!this.buffer) return;
     this.stopSource();
@@ -281,10 +283,11 @@ export class Deck {
       }
     };
     // Start every source on the same instant so the stems stay phase-locked.
-    const when = ctx.currentTime;
+    const when = ctx.currentTime + delay;
     list.forEach((s) => s.start(when, at));
     this.srcs = list;
     this.anchor(at);
+    this.startedAt += delay;
   }
 
   private stopSource() {
@@ -317,7 +320,52 @@ export class Deck {
   }
 
   toggle() {
-    this.playing ? this.pause() : this.play();
+    if (this.playing) { this.pause(); return; }
+    const other = this.mixer.decks.find((d) => d !== this);
+    if (this.quantize && other) this.playOnBeat(other); else this.play();
+  }
+
+  /** True between pressing PLAY and the moment the deck actually starts (waiting for the other deck's beat). */
+  get armed(): boolean {
+    return this.playing && this.mixer.clock() < this.startedAt;
+  }
+
+  /**
+   * Start on the other deck's beat. The cue point snaps to this track's nearest beat, and the start waits for the other
+   * deck's next beat (its next downbeat when the cue is itself a downbeat), so the two grids meet exactly whatever the click timing.
+   */
+  playOnBeat(leader: Deck) {
+    const a = this.analysis, la = leader.analysis;
+    if (!this.buffer || this.playing) return;
+    if (!a || !la || !leader.playing) { this.play(); return; }
+    let from = this.offset >= this.buffer.duration - 0.05 ? 0 : this.offset;
+    const bi = Math.round(beatPos(a, from));
+    from = Math.max(0, timeAtBeat(a, bi));
+    const mod4 = (n: number) => ((n % 4) + 4) % 4;
+    const beatSec = 60 / (localBpm(la, leader.position) * leader.rate * leader.bend);
+    const lb = beatPos(la, leader.position);
+    const wantBar = mod4(bi) === mod4(a.barOffset);
+    let target = Math.ceil(lb + 0.02);
+    if (wantBar) while (mod4(target) !== mod4(la.barOffset)) target++;
+    let delay = (target - lb) * beatSec;
+    if (delay < 0.05) delay += (wantBar ? 4 : 1) * beatSec; // too close to schedule cleanly: take the next one
+    this.syncBias = 0;
+    this.startSource(from, delay);
+    this.playing = true;
+  }
+
+  /**
+   * One press beat-snap of a playing deck onto the other deck's beats, without touching either tempo: first by the grids, then
+   * refined by the kick drums when both tracks have enough of them. Returns how far the deck moved in ms (null if it could not run).
+   */
+  snapBeats(leader: Deck): number | null {
+    if (!this.playing || !leader.playing || !this.analysis || !leader.analysis || this.armed) return null;
+    const before = this.phaseErrorMs(leader);
+    this.syncBias = 0;
+    this.syncPhaseTo(leader);
+    this.alignToAudio(leader);
+    const after = this.phaseErrorMs(leader);
+    return before === null || after === null ? 0 : Math.round(before - after);
   }
 
   seek(t: number) {

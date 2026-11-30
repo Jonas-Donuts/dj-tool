@@ -139,6 +139,8 @@ function deckHtml(d: Label) {
     <div class="bend">
       <button class="small" id="${d}-bendL" title="Hold to slow down">◀ BEND</button>
       <button class="small" id="${d}-bendR" title="Hold to speed up">BEND ▶</button>
+      <button class="small" id="${d}-snap" title="Snap this deck's beats onto the other deck's beats right now (tempo untouched)">SNAP</button>
+      <button class="small" id="${d}-quant" title="Quantize: PLAY waits for the other deck's beat, so you cannot miss it by clicking early or late">QUANT</button>
     </div>
    </div>
    <div class="deck-right">
@@ -564,6 +566,18 @@ LABELS.forEach((L) => {
     const d = deckOf(L);
     if (d.syncTo) d.disableSync();
     else d.enableSync(otherOf(L));
+  };
+
+  $(`${L}-snap`).onclick = async () => {
+    const d = deckOf(L), b = $(`${L}-snap`);
+    const ms = d.snapBeats(otherOf(L));
+    b.textContent = ms === null ? "SNAP: both decks must play" : Math.abs(ms) < 3 ? "ON BEAT" : `MOVED ${ms > 0 ? "+" : ""}${ms} ms`;
+    setTimeout(() => { b.textContent = "SNAP"; }, 1600);
+  };
+  $(`${L}-quant`).onclick = () => {
+    const on = !deckOf(L).quantize;
+    LABELS.forEach((x) => { deckOf(x).quantize = on; });
+    try { localStorage.setItem("djtool.quant", on ? "1" : "0"); } catch { /* ignore */ }
   };
 
   // CUE: playing → return to cue and stop; stopped away from cue → set cue here;
@@ -1045,6 +1059,8 @@ function frame(now: number) {
       $(`${L}-reset`).classList.toggle("on", d.ramp !== null);
 
       $(`${L}-play`).classList.toggle("on", d.playing);
+      $(`${L}-play`).classList.toggle("armed", d.armed);
+      $(`${L}-quant`).classList.toggle("on", d.quantize);
       $(`${L}-sync`).classList.toggle("on", d.syncTo !== null);
       if (d.syncTo || d.ramp) $<HTMLInputElement>(`${L}-tempoSlider`).value = String(Math.max(-8, Math.min(8, (d.rate - 1) * 100)));
 
