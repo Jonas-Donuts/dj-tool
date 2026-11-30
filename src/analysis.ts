@@ -94,14 +94,25 @@ export function timeAtBeat(a: Analysis, idx: number): number {
   return b[i] + (idx - i) * (b[i + 1] - b[i]);
 }
 
-/** Local tempo in BPM at track time t, averaged over about 4 beats so it stays smooth. */
+/**
+ * Tempo in BPM at track time t. A fixed-tempo track always answers with its one tempo, so readouts, sync and planning never wobble.
+ * Only a track whose tempo really changes (mode "variable") is read locally, averaged over 16 beats so it stays calm.
+ */
 export function localBpm(a: Analysis, t: number): number {
+  if (a.mode === "fixed") return a.bpm;
   const b = a.beats, n = b.length;
   if (n < 2) return a.bpm;
   const i = Math.round(Math.max(0, Math.min(n - 1, beatPos(a, t))));
-  const i0 = Math.max(0, i - 2), i1 = Math.min(n - 1, i + 2);
+  const i0 = Math.max(0, i - 8), i1 = Math.min(n - 1, i + 8);
   if (i1 <= i0) return a.bpm;
   return (60 * (i1 - i0)) / (b[i1] - b[i0]);
+}
+
+/** Songs are kept between MIN_BPM and MAX_BPM: slower readings are really half-time (the grid is doubled), faster ones double-time. */
+export const MIN_BPM = 70, MAX_BPM = 180;
+export function normalizeTempo(a: Analysis) {
+  for (let k = 0; k < 4 && a.bpm < MIN_BPM && a.beats.length > 1; k++) scaleGrid(a, "double");
+  for (let k = 0; k < 4 && a.bpm > MAX_BPM && a.beats.length > 3; k++) scaleGrid(a, "half");
 }
 
 /** The parts of an analysis worth keeping between sessions. The waveform is left out on purpose:
@@ -130,6 +141,7 @@ export function restoreAnalysis(buf: AudioBuffer, g: GridData): Analysis | null 
     duration: buf.duration, binRate: bins.binRate, peaks: bins.peaks, low: bins.low, mid: bins.mid, high: bins.high,
   };
   refresh(a);
+  normalizeTempo(a); // grids saved with an odd tempo (for example 23.6 BPM after repeated half-time presses) are brought back into range
   return a;
 }
 
@@ -151,6 +163,8 @@ export function anchorGrid(a: Analysis, t: number) {
 }
 
 export function scaleGrid(a: Analysis, how: "half" | "double") {
+  if (how === "half" && a.bpm / 2 < 55) return; // never drop below 55 BPM
+  if (how === "double" && a.bpm * 2 > 220) return;
   const b = a.beats;
   if (how === "half") {
     const out = new Float64Array(Math.ceil(b.length / 2));
@@ -363,14 +377,25 @@ export function analyze(buf: AudioBuffer): Analysis {
   let beats: Float64Array;
   let mode: "fixed" | "variable" = "fixed";
   if (times.length >= 8) {
+    // Robust straight-line fit: refit while ignoring beats more than 25 ms off the line, so a few loose beats (breakdowns, tracker slips) do not decide.
     const n = times.length;
-    let sx = 0, sy = 0, sxx = 0, sxy = 0;
-    for (let i = 0; i < n; i++) { sx += i; sy += times[i]; sxx += i * i; sxy += i * times[i]; }
-    const slope = (n * sxy - sx * sy) / (n * sxx - sx * sx);
-    const icpt = (sy - slope * sx) / n;
-    const devs = times.map((v, i) => Math.abs(v - (icpt + slope * i))).sort((a, b) => a - b);
-    const p90 = devs[Math.floor(devs.length * 0.9)];
-    if (p90 < 0.012) {
+    const fit = (use: boolean[]) => {
+      let m = 0, sx = 0, sy = 0, sxx = 0, sxy = 0;
+      for (let i = 0; i < n; i++) if (use[i]) { m++; sx += i; sy += times[i]; sxx += i * i; sxy += i * times[i]; }
+      const slope = (m * sxy - sx * sy) / (m * sxx - sx * sx);
+      return { slope, icpt: (sy - slope * sx) / m };
+    };
+    let use = times.map(() => true);
+    let { slope, icpt } = fit(use);
+    for (let it = 0; it < 4; it++) {
+      use = times.map((v, i) => Math.abs(v - (icpt + slope * i)) < 0.025);
+      if (use.filter(Boolean).length < 8) break;
+      ({ slope, icpt } = fit(use));
+    }
+    const inliers = use.filter(Boolean).length / n;
+    // The tempo only counts as changing when a straight grid cannot follow the beats: fewer than 80% of them sit within 25 ms of the fitted line.
+    const clearlyChanging = inliers < 0.8;
+    if (!clearlyChanging) {
       const count = Math.ceil((duration - icpt) / slope) + 1;
       beats = new Float64Array(Math.max(count, 2));
       for (let i = 0; i < beats.length; i++) beats[i] = icpt + slope * i;
@@ -390,6 +415,7 @@ export function analyze(buf: AudioBuffer): Analysis {
     peaks: bins.peaks, low: bins.low, mid: bins.mid, high: bins.high,
   };
   refresh(a);
+  normalizeTempo(a);
   a.groove = computeGroove(oLow, oAll, a.beats, envRate);
   return a;
 }

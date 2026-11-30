@@ -901,6 +901,11 @@ window.addEventListener("keydown", async (e) => {
 });
 
 // ---------- automix ----------
+/** Steady tempo readout: the track's one tempo times the pitch fader. Tracks whose tempo really changes show their average with a ~. */
+function shownBpm(d: Deck): string {
+  const a = d.analysis!;
+  return (a.bpm * d.rate).toFixed(1) + (a.mode === "variable" ? "~" : "");
+}
 function deckProfile(l: Label) {
   const d = deckOf(l);
   return d.analysis && d.buffer ? { name: d.title, analysis: d.analysis, structure: d.structure, key: d.key ? transposeKey(d.key, d.keyShift) : null, duration: d.buffer.duration, hasStems: d.stems !== null } : null;
@@ -1003,7 +1008,7 @@ function frame(now: number) {
 
       if (!slow) return;
       const o = otherOf(L);
-      setText(`${L}-bpm`, d.analysis ? d.bpm.toFixed(1) : "--");
+      setText(`${L}-bpm`, d.analysis ? shownBpm(d) : "--");
       setText(`${L}-tempo`, `${((d.rate - 1) * 100).toFixed(1)}%`);
       setText(`${L}-time`, d.buffer ? `${fmt(d.position)} / ${fmt(d.buffer.duration)}` : "0:00 / 0:00");
       setText(`${L}-gmode`, d.analysis ? (d.analysis.mode === "fixed" ? "FIXED GRID" : "DRIFT GRID") : "—");
@@ -1011,7 +1016,7 @@ function frame(now: number) {
 
       // jog centre: BPM and time
       const dur = d.buffer?.duration ?? 0, pos = d.position, rem = Math.max(0, dur - pos);
-      setText(`${L}-jbpm`, d.analysis ? d.bpm.toFixed(1) : "--");
+      setText(`${L}-jbpm`, d.analysis ? shownBpm(d) : "--");
       setText(`${L}-jtime`, d.buffer ? fmt(pos) : "0:00");
       setText(`${L}-jrem`, d.buffer ? `-${fmt(rem)}` : "");
 
