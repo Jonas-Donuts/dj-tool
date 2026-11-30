@@ -223,6 +223,65 @@ function computeGroove(oLow: Float32Array, oAll: Float32Array, beats: Float64Arr
   return { swing, fourFloor, offKick, confidence: Math.min(1, sw.length / Math.max(1, n) * 1.5) };
 }
 
+
+/**
+ * Whole-track comb scan: for every tempo from 70 to 180 BPM (0.1 steps) slide a comb of beats over the kick/onset envelope and score how
+ * much onset energy lands on it at the best phase. A track with a constant tempo gives one sharp peak (for example 130.0 BPM), which
+ * autocorrelation can miss when the rhythm is syncopated. Returns null when no tempo stands clearly above the rest.
+ */
+function combScan(onset: Float32Array, envRate: number): { bpm: number; ratio: number; phaseDrift: number; phase: number } | null {
+  const frames = onset.length;
+  let mean = 0;
+  for (let i = 0; i < frames; i++) mean += onset[i];
+  mean /= Math.max(1, frames);
+  if (mean <= 0) return null;
+  // max over +-1 frame, so a few ms of jitter does not hide a hit
+  const m3 = new Float32Array(frames);
+  for (let i = 0; i < frames; i++) m3[i] = Math.max(onset[i], onset[i - 1] ?? 0, onset[i + 1] ?? 0);
+  const quality = (bpm: number, step: number): number => {
+    const p = (60 * envRate) / bpm;
+    let best = 0;
+    for (let ph = 0; ph < p; ph += step) {
+      let s = 0, c = 0;
+      for (let x = ph; x < frames - 1; x += p) { s += m3[Math.round(x)]; c++; }
+      if (c && s / c > best) best = s / c;
+    }
+    return best / mean;
+  };
+  const qs: { bpm: number; q: number }[] = [];
+  for (let b = 70; b <= 180; b += 0.1) qs.push({ bpm: b, q: quality(b, 1) });
+  // prominence: how far a tempo stands above its own surroundings (1-2 BPM either side). A constant-tempo track has a very narrow peak.
+  const at = (i: number) => qs[Math.max(0, Math.min(qs.length - 1, i))].q;
+  let top = qs[0], topProm = 0;
+  for (let i = 0; i < qs.length; i++) {
+    const side = (at(i - 20) + at(i - 15) + at(i + 15) + at(i + 20)) / 4;
+    const prom = qs[i].q / Math.max(side, 1e-9);
+    if (prom > topProm) { topProm = prom; top = qs[i]; }
+  }
+  let rb = top.bpm, rq = top.q;
+  for (let b = top.bpm - 0.3; b <= top.bpm + 0.3; b += 0.02) { const q = quality(b, 0.5); if (q > rq) { rq = q; rb = b; } }
+  void mean;
+  // a real constant tempo keeps the same beat phase in every quarter of the track; a chance peak wanders
+  const p = (60 * envRate) / rb;
+  const bestPhase = (from: number, to: number) => {
+    let bp = 0, bv = -1;
+    for (let ph = 0; ph < p; ph += 0.5) { let sum = 0; for (let x = from + ph; x < to - 1; x += p) sum += m3[Math.round(x)]; if (sum > bv) { bv = sum; bp = ph; } }
+    return bp;
+  };
+  const q = Math.floor(frames / 4);
+  const base = bestPhase(0, frames);
+  let worst = 0;
+  for (let k = 0; k < 4; k++) {
+    const from = k * q;
+    const ph = bestPhase(from, from + q);
+    // phase relative to the global comb, measured at this quarter's start
+    let d = ((ph - (((base - from) % p) + p) % p) % p + p) % p;
+    if (d > p / 2) d -= p;
+    worst = Math.max(worst, Math.abs(d) / p);
+  }
+  return { bpm: rb, ratio: topProm, phaseDrift: worst, phase: base / envRate };
+}
+
 // ---------- main analysis ----------
 
 export function analyze(buf: AudioBuffer): Analysis {
@@ -296,6 +355,29 @@ export function analyze(buf: AudioBuffer): Analysis {
   let bpm = (60 * envRate) / lagF;
   while (bpm < 80) bpm *= 2;
   while (bpm > 175) bpm /= 2;
+  // A constant-tempo track shows one sharp peak in a fine whole-track comb scan; trust it over the autocorrelation when it is clear and steady.
+  const cs = combScan(oLow, envRate);
+  if (cs && cs.ratio >= 1.2 && cs.phaseDrift < 0.3 && Math.abs(cs.bpm - bpm) > 0.8) {
+    // constant tempo found: use its exact grid (no tracking), phase from the comb, first beat pulled onto the nearest kick
+    const per = 60 / cs.bpm;
+    let t0 = cs.phase % per;
+    const f0 = Math.round(t0 * envRate);
+    let bf = f0, bv = -1;
+    for (let f = f0 - 6; f <= f0 + 6; f++) if (f >= 0 && f < frames && oLow[f] > bv) { bv = oLow[f]; bf = f; }
+    t0 = bf / envRate;
+    const count = Math.ceil((duration - t0) / per) + 1;
+    const beats = new Float64Array(Math.max(count, 2));
+    for (let i = 0; i < beats.length; i++) beats[i] = t0 + i * per;
+    const fa: Analysis = {
+      groove: { swing: 0.5, fourFloor: 0, offKick: 0, confidence: 0 },
+      bpm: cs.bpm, firstBeat: beats[0], beats, mode: "fixed", barOffset: 0, duration, binRate: bins.binRate,
+      peaks: bins.peaks, low: bins.low, mid: bins.mid, high: bins.high,
+    };
+    refresh(fa);
+    normalizeTempo(fa);
+    fa.groove = computeGroove(oLow, oAll, fa.beats, envRate);
+    return fa;
+  }
 
   // 2) Phase: slide a comb of kicks over the first 30 s and keep the best offset (period fixed at the estimate).
   let p0 = (60 * envRate) / bpm; // frames per beat
