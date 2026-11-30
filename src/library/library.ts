@@ -214,7 +214,8 @@ export class Library extends EventTarget {
   }
 
   hasCurrentAnalysis(t: TrackRecord | undefined): boolean {
-    return !!t && !!t.grid && t.analysisVersion === ANALYSIS_VERSION;
+    // a grid the user edited by hand is theirs: it stays valid across analysis versions
+    return !!t && !!t.grid && (t.analysisVersion === ANALYSIS_VERSION || !!t.grid.manual?.edited);
   }
 
   /** Change fields and write them (coalesced, so fast edits like hot cues don't hammer the disk). */

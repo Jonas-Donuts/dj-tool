@@ -2,6 +2,7 @@
 
 import { Automix } from "./automix";
 import type { Deck, Mixer } from "./engine";
+import { downbeatConfirmed } from "./analysis";
 import { MAX_BPM_GAP, fallbackPlan, GENRE_INFO, genreOf, harmonizeOrder, orderCost, pairFit, planTransitions, STYLE_INFO, topSuggestions, type Genre, type GenreChoice, type Plan, type Style, type TrackProfile } from "./mixplan";
 import { analyze, type Groove } from "./analysis";
 import { camelot, detectKey, keyName, type KeyInfo } from "./key";
@@ -374,9 +375,23 @@ export class AutomixUI {
     this.renderQueue(false);
   }
 
+  /** Bar 1 is only a guess on a deck the user has not marked: kicks can land on snares if the guess is wrong. */
+  private downbeatNote(): string {
+    if (!this.pair) return "";
+    const guess: string[] = [];
+    for (const l of [this.pair.out, this.pair.inn]) {
+      const key = l === "A" ? "Z" : "M";
+      const pr = this.api.profile(l);
+      if (pr && !downbeatConfirmed(pr.analysis)) guess.push(`${l} (${key})`);
+    }
+    if (!guess.length) return "";
+    return `Bar 1 on deck ${guess.join(" and ")} is auto-detected. If the kicks of the two songs land on each other's snares, play the first kick and press the key in brackets, or the 1 button, to set bar 1.`;
+  }
+
   private renderPlans() {
     const am = this.automix;
-    const sig = `${am?.active}|${this.sel}|${this.plans.map((p) => p.style + p.outStart.toFixed(1) + p.inStart.toFixed(1) + p.score.toFixed(2)).join(",")}|${this.pair?.out}`;
+    const note = this.downbeatNote();
+    const sig = `${note}|${am?.active}|${this.sel}|${this.plans.map((p) => p.style + p.outStart.toFixed(1) + p.inStart.toFixed(1) + p.score.toFixed(2)).join(",")}|${this.pair?.out}`;
     if (sig === this.sig) return;
     this.sig = sig;
     const box = this.$("amxPlans");
@@ -387,7 +402,7 @@ export class AutomixUI {
     }
     if (!this.pair) { box.innerHTML = `<div class="muted">Start a track on one deck and load another on the other deck to see suggestions.</div>`; return; }
     if (!this.plans.length) { box.innerHTML = `<div class="muted">No suggestion yet. Both decks need a loaded track with a detected beat grid, and the playing track needs a clean mix-out point still ahead.</div>`; return; }
-    box.innerHTML = this.plans.map((p, i) => `
+    box.innerHTML = (note ? `<div class="plan-note">${esc(note)}</div>` : "") + this.plans.map((p, i) => `
       <div class="plan ${i === this.sel ? "sel" : ""}" data-i="${i}">
         <div class="plan-top"><b>${p.label}</b><span class="score" title="Overall fit: section, key, tempo and energy">${Math.round(p.score * 100)}</span></div>
         <div class="plan-line">${this.pair!.out} ${fmt(p.outStart)} (${p.outLabel}) → ${this.pair!.inn} ${fmt(p.inStart)} (${p.inLabel}) · ${p.beats} beats</div>

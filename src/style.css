@@ -442,3 +442,4 @@ button.icon:hover { color: var(--text); background: #272d3c; }
 .lib-dcount { color: var(--muted); }
 .lib-dbtns { display: flex; justify-content: flex-end; gap: 8px; margin-top: 10px; }
 .lib-dbtns .on { background: #1d3a44; border-color: var(--a); }
+.plan-note { font-size: 12px; color: #e8a24a; background: #2a2418; border: 1px solid #4a3d22; border-radius: 8px; padding: 8px 10px; line-height: 1.35; }

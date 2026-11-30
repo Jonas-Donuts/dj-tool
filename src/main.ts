@@ -10,7 +10,7 @@ import { detectKey, keyName, camelot, transposeKey } from "./key";
 import * as spotify from "./spotify";
 import { initHelp } from "./help";
 import { Recorder, recordingFileName, saveBlob } from "./recorder";
-import { shiftGrid, anchorGrid, scaleGrid, setDownbeat, analyze, restoreAnalysis, gridOf, type Analysis } from "./analysis";
+import { shiftGrid, anchorGrid, scaleGrid, markDownbeat, markEdited, reapplyDownbeat, analyze, restoreAnalysis, gridOf, type Analysis } from "./analysis";
 import { analyzeStructure, applyHeadings, relabelSection, SECTION_LABELS } from "./sections";
 import { FX_TYPES, FX_DIVISIONS, FxType } from "./fx";
 import { StemSeparator, StemStatus, StemJob } from "./stems/client";
@@ -94,7 +94,7 @@ function screenHtml(d: Label) {
         <button class="small" id="${d}-gAnchor" title="Snap the nearest beat to the playhead">⚓ here</button>
         <button class="small" id="${d}-gHalf" title="Halve BPM (grid every 2nd beat)">½</button>
         <button class="small" id="${d}-gDouble" title="Double BPM">×2</button>
-        <button class="small" id="${d}-gOne" title="Mark the nearest beat as the bar's downbeat">1</button>
+        <button class="small" id="${d}-gOne" title="Mark the nearest beat as bar 1 (shortcut: Z for deck A, M for deck B). Saved with the track.">1</button>
       </div>
       <div class="phase" title="Beat alignment vs the other deck"><i id="${d}-phase"></i></div>
     </div>
@@ -332,6 +332,8 @@ async function loadBuffer(L: Label, buf: AudioBuffer, title: string, artist: str
   // a track analysed before loads its beat grid from the library: only the waveform is rebuilt
   const saved = rec && lib.hasCurrentAnalysis(rec) ? restoreAnalysis(buf, rec.grid!) : null;
   await deck.load(buf, title, saved);
+  // a fresh analysis keeps the bar 1 the user marked before
+  if (!saved && deck.analysis && rec?.grid?.manual?.downbeat !== undefined) reapplyDownbeat(deck.analysis, rec.grid.manual.downbeat);
   if (rec) applySavedCues(deck, rec);
   $<HTMLInputElement>(`${L}-tempoSlider`).value = "0";
   setMeta(L, title, artist, artUrl, artSrc);
@@ -372,7 +374,7 @@ function deckSig(d: Deck): { cue: string; grid: string } {
   const a = d.analysis;
   return {
     cue: `${d.cuePoint.toFixed(3)}|${d.hotCues.map((c) => (c === null ? "-" : c.toFixed(3))).join(",")}|${d.lastLoop ? `${d.lastLoop.start.toFixed(3)}-${d.lastLoop.end.toFixed(3)}` : ""}`,
-    grid: a ? `${a.beats.length}|${a.beats[0].toFixed(4)}|${a.beats[a.beats.length - 1].toFixed(4)}|${a.barOffset}` : "",
+    grid: a ? `${a.beats.length}|${a.beats[0].toFixed(4)}|${a.beats[a.beats.length - 1].toFixed(4)}|${a.barOffset}|${a.manual?.downbeat?.toFixed(3) ?? ""}|${a.manual?.edited ? 1 : 0}` : "",
   };
 }
 
@@ -414,6 +416,7 @@ async function loadSavedStems(L: Label, rec: TrackRecord, buf: AudioBuffer) {
 async function analyzeForLibrary(rec: TrackRecord, file: File) {
   const buf = await ensureMixer().ctx.decodeAudioData(await file.arrayBuffer());
   const a = analyze(buf);
+  if (rec.grid?.manual?.downbeat !== undefined) reapplyDownbeat(a, rec.grid.manual.downbeat);
   const key = detectKey(buf);
   const st = analyzeStructure(buf, a, null);
   lib.update(rec.id, { grid: gridOf(a), key, structure: st, analysisVersion: ANALYSIS_VERSION, duration: buf.duration });
@@ -639,12 +642,12 @@ LABELS.forEach((L) => {
 
   // beat grid editing
   const withGrid = (fn: (d: Deck) => void) => () => { const d = deckOf(L); if (d.analysis) fn(d); };
-  $(`${L}-gL`).onclick = withGrid((d) => shiftGrid(d.analysis!, -0.005));
-  $(`${L}-gR`).onclick = withGrid((d) => shiftGrid(d.analysis!, 0.005));
-  $(`${L}-gAnchor`).onclick = withGrid((d) => anchorGrid(d.analysis!, d.position));
-  $(`${L}-gHalf`).onclick = withGrid((d) => scaleGrid(d.analysis!, "half"));
-  $(`${L}-gDouble`).onclick = withGrid((d) => scaleGrid(d.analysis!, "double"));
-  $(`${L}-gOne`).onclick = withGrid((d) => setDownbeat(d.analysis!, d.position));
+  $(`${L}-gL`).onclick = withGrid((d) => { shiftGrid(d.analysis!, -0.005); markEdited(d.analysis!); });
+  $(`${L}-gR`).onclick = withGrid((d) => { shiftGrid(d.analysis!, 0.005); markEdited(d.analysis!); });
+  $(`${L}-gAnchor`).onclick = withGrid((d) => { anchorGrid(d.analysis!, d.position); markEdited(d.analysis!); });
+  $(`${L}-gHalf`).onclick = withGrid((d) => { scaleGrid(d.analysis!, "half"); markEdited(d.analysis!); });
+  $(`${L}-gDouble`).onclick = withGrid((d) => { scaleGrid(d.analysis!, "double"); markEdited(d.analysis!); });
+  $(`${L}-gOne`).onclick = withGrid((d) => markDownbeat(d.analysis!, d.position));
 
   // stems
   $(`${L}-split`).onclick = () => startSplit(L);
@@ -896,6 +899,13 @@ window.addEventListener("keydown", async (e) => {
   if (tag === "INPUT" || tag === "SELECT" || e.repeat || e.metaKey || e.ctrlKey || e.altKey) return;
   if (e.code === "Space") { e.preventDefault(); await ensureMixer().resume(); deckOf("A").toggle(); return; }
   if (e.code === "Enter") { e.preventDefault(); await ensureMixer().resume(); deckOf("B").toggle(); return; }
+  // Z / M: mark the beat under the playhead as bar 1 on deck A / B (tap on the first kick while the track plays)
+  if (e.code === "KeyZ" || e.code === "KeyM") {
+    const L: Label = e.code === "KeyZ" ? "A" : "B";
+    const d = deckOf(L);
+    if (d.analysis) { e.preventDefault(); markDownbeat(d.analysis, d.position); }
+    return;
+  }
   const hit = KEYS[e.code];
   if (hit) { e.preventDefault(); await ensureMixer().resume(); padPress(hit[0], hit[1], e.shiftKey); }
 });

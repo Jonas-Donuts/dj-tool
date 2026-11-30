@@ -16,8 +16,12 @@ export interface Groove {
   confidence: number;
 }
 
+/** What the user set by hand. Survives re-analysis: `edited` keeps the whole saved grid, `downbeat` is re-applied to a fresh analysis. */
+export interface ManualMarks { downbeat?: number; edited?: boolean }
+
 export interface Analysis {
   groove: Groove;
+  manual?: ManualMarks;
   bpm: number; // average BPM of the whole track
   firstBeat: number; // time of beats[0], seconds
   beats: Float64Array; // beat times in seconds (editable by the user)
@@ -125,10 +129,11 @@ export interface GridData {
   barOffset: number;
   duration: number;
   groove: Groove;
+  manual?: ManualMarks;
 }
 
 export function gridOf(a: Analysis): GridData {
-  return { bpm: a.bpm, firstBeat: a.firstBeat, beats: a.beats.slice(), mode: a.mode, barOffset: a.barOffset, duration: a.duration, groove: { ...a.groove } };
+  return { bpm: a.bpm, firstBeat: a.firstBeat, beats: a.beats.slice(), mode: a.mode, barOffset: a.barOffset, duration: a.duration, groove: { ...a.groove }, ...(a.manual ? { manual: { ...a.manual } } : {}) };
 }
 
 /** Rebuild a full analysis from a saved grid: only the waveform is computed, the beat and tempo work is skipped.
@@ -139,6 +144,7 @@ export function restoreAnalysis(buf: AudioBuffer, g: GridData): Analysis | null 
   const a: Analysis = {
     groove: { ...g.groove }, bpm: g.bpm, firstBeat: g.beats[0], beats: Float64Array.from(g.beats), mode: g.mode, barOffset: g.barOffset,
     duration: buf.duration, binRate: bins.binRate, peaks: bins.peaks, low: bins.low, mid: bins.mid, high: bins.high,
+    ...(g.manual ? { manual: { ...g.manual } } : {}),
   };
   refresh(a);
   normalizeTempo(a); // grids saved with an odd tempo (for example 23.6 BPM after repeated half-time presses) are brought back into range
@@ -185,6 +191,28 @@ export function scaleGrid(a: Analysis, how: "half" | "double") {
 export function setDownbeat(a: Analysis, t: number) {
   const i = Math.round(beatPos(a, t));
   a.barOffset = ((i % 4) + 4) % 4;
+}
+
+/** The user marked beat 1 by hand: set it and remember the time so a later re-analysis can apply it again. */
+export function markDownbeat(a: Analysis, t: number) {
+  const i = Math.round(beatPos(a, t));
+  setDownbeat(a, t);
+  a.manual = { ...a.manual, downbeat: timeAtBeat(a, i) };
+}
+
+/** The user moved or rescaled the grid by hand: the saved grid is theirs and is never replaced by a new analysis. */
+export function markEdited(a: Analysis) {
+  a.manual = { ...a.manual, edited: true };
+}
+
+/** Re-apply a remembered downbeat to a fresh analysis (nearest beat to the saved time). */
+export function reapplyDownbeat(a: Analysis, t: number) {
+  markDownbeat(a, t);
+}
+
+/** True when the user has confirmed where bar 1 is (or edited the grid), false when the downbeat is only the detector's guess. */
+export function downbeatConfirmed(a: Analysis): boolean {
+  return !!a.manual && (a.manual.downbeat !== undefined || !!a.manual.edited);
 }
 
 /**

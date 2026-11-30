@@ -50,7 +50,7 @@ const RULES: [string, string][] = [
   ["[id$=-gAnchor]", "Snap the nearest beat to the playhead."],
   ["[id$=-gHalf]", "Halve the BPM (grid every second beat)."],
   ["[id$=-gDouble]", "Double the BPM."],
-  ["[id$=-gOne]", "Mark the nearest beat as the first beat of a bar."],
+  ["[id$=-gOne]", "Mark the nearest beat as the first beat of a bar. Shortcut: Z (deck A) or M (deck B) while the track plays. Automix trusts a marked bar 1 and the library remembers it, even when the track is analysed again."],
   [".fx-row select:nth-of-type(1)", "Effect type."],
   [".fx-row select:nth-of-type(2)", "Effect length in beats (follows the track's tempo)."],
   [".fx-row input[type=range]", "Effect amount."],
