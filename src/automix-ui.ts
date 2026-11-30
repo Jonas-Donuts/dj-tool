@@ -7,6 +7,8 @@ import { MAX_BPM_GAP, fallbackPlan, GENRE_INFO, genreOf, harmonizeOrder, orderCo
 import { analyze, type Groove } from "./analysis";
 import { camelot, detectKey, keyName, type KeyInfo } from "./key";
 import { analyzeStructure } from "./sections";
+import { Reviewer } from "./clip";
+import type { Moment } from "./clip";
 import { TransitionLog, FEEDBACK_TAGS, type FeedbackTag } from "./translog";
 import type { Mark } from "./waveform";
 
@@ -69,6 +71,10 @@ export class AutomixUI {
   private sig = "";
   private qSig = "";
   readonly log = new TransitionLog();
+  private review = new Reviewer();
+  private viewId: number | null = null;
+  private logDirty = false;
+  private noAudio = new Set<number>();
 
   constructor(api: AutomixApi) {
     this.api = api;
@@ -118,6 +124,7 @@ export class AutomixUI {
     document.body.appendChild(this.el);
     this.wire();
     this.log.onChange = () => this.renderLog();
+    this.$("amxLog").addEventListener("focusout", () => setTimeout(() => { if (this.logDirty && !this.typing()) this.renderLog(); }, 0));
     this.renderLog();
   }
 
@@ -280,7 +287,9 @@ export class AutomixUI {
     if (!this.pair) return;
     this.automix.rampBackBeats = this.rampBack;
     this.automix.arm(plan, this.api.deckOf(this.pair.out), this.api.deckOf(this.pair.inn));
+    this.log.setMixer(m);
     this.log.begin(plan, this.api.deckOf(this.pair.out), this.api.deckOf(this.pair.inn));
+    this.viewId = null;
     this.status = `Armed: ${plan.label}, starts at ${fmt(plan.outStart)}`;
   }
 
@@ -300,6 +309,7 @@ export class AutomixUI {
   tick(now: number) {
     const m = this.api;
     this.log.tick(this.automix, now);
+    this.drawWave();
     // lazily create the executor once the audio engine exists
     if (this.automix?.active) {
       this.automix.tick();
@@ -385,34 +395,133 @@ export class AutomixUI {
     this.renderQueue(false);
   }
 
+  private typing(): boolean { const a = document.activeElement as HTMLElement | null; return !!a && this.$("amxLog").contains(a) && (a.tagName === "TEXTAREA" || (a.tagName === "INPUT" && (a as HTMLInputElement).type === "text")); }
+
+  private viewed() { return this.log.recording ?? this.log.entries.find((x) => x.id === this.viewId) ?? this.log.latest(); }
+
+  /** Mark a moment while a recording runs (button or X key). */
+  markLive(): boolean {
+    const m = this.log.markLive();
+    if (!m) return false;
+    this.viewId = this.log.recording?.id ?? this.viewId;
+    const el = this.el.querySelector("#logLive"); if (el) { el.classList.add("hit"); setTimeout(() => el.classList.remove("hit"), 400); }
+    return true;
+  }
+
+  private tsec(t: number) { return `${Math.floor(t / 60)}:${(t % 60).toFixed(1).padStart(4, "0")}`; }
+
   private renderLog() {
     const box = this.$("amxLog");
     if (!box) return;
-    const e = this.log.latest();
-    if (!e) { box.innerHTML = `<div class="muted">Run a transition and it is recorded here. Rate it, tag what you heard, then copy or download the report to send.</div>`; return; }
-    const p = e.plan as Plan;
-    const running = this.log.current === e;
+    if (this.typing()) { this.logDirty = true; return; }
+    this.logDirty = false;
+    const e = this.viewed();
+    const rec = this.log.recording;
+    const manual = this.log.current?.kind === "manual";
+    const head = `<div class="amx-row">
+        <select id="logPick" title="Pick a saved transition to review">${[...this.log.entries].reverse().map((x) => `<option value="${x.id}" ${e && x.id === e.id ? "selected" : ""}>#${x.id} ${x.kind === "manual" ? "Manual mix" : esc(x.out.title.slice(0, 18)) + " → " + esc(x.inn.title.slice(0, 18))}${x.feedback.rating ? " · " + x.feedback.rating : ""}${x.clip ? " ♪" : ""}</option>`).join("") || "<option>No transitions yet</option>"}</select>
+        <button class="small rec ${manual ? "on" : ""}" id="logRec" title="Record whatever you mix by hand, then listen back and comment. Blends run by Automix are recorded automatically.">${manual ? "■ STOP" : "● REC MIX"}</button>
+        <label class="mini" title="Record every Automix blend (from 10 seconds before it starts until 6 seconds after it ends)"><input type="checkbox" id="logAuto" ${this.log.autoRecord ? "checked" : ""} /> record blends</label></div>`;
+    const live = rec ? `<div class="log-live" id="logLive"><span class="recdot">●</span> RECORDING <b id="logElapsed">${this.tsec(this.log.recorder.elapsed)}</b><button class="small mark" id="logMark" title="Press whenever you hear something worth a comment. Shortcut: X. You describe it afterwards, while listening back.">◆ MARK THIS MOMENT (X)</button></div>` : "";
+    if (!e) { box.innerHTML = head + `<div class="muted">Run an Automix blend (it records itself) or press ● REC MIX and mix by hand. Then listen back, mark moments and type what you heard.</div>`; this.wireHead(box, null); return; }
+    const p = e.plan as { label?: string };
     const fb = e.feedback;
-    box.innerHTML = `
-      <div class="log-line"><b>#${e.id}</b> ${esc(e.out.title)} → ${esc(e.inn.title)}<br><span class="mini">${esc(p.label)} · ${esc(e.result.outcome)}${e.result.maxPhaseErrMs !== null ? ` · beat error median ${e.result.medianPhaseErrMs} ms, worst ${e.result.maxPhaseErrMs} ms` : ""}${e.flags.length ? ` · ${e.flags.length} flag${e.flags.length > 1 ? "s" : ""}` : ""}</span></div>
-      <div class="amx-row"><button class="small flag" id="logFlag" ${running ? "" : "disabled"} title="While a blend plays: press when you hear something wrong. The moment is saved.">FLAG THIS MOMENT</button>
-        ${(["good", "ok", "bad"] as const).map((r) => `<button class="small rate ${fb.rating === r ? "on" : ""}" data-rate="${r}">${r.toUpperCase()}</button>`).join("")}</div>
+    const ms = e.moments ?? [];
+    let review = "";
+    if (rec?.id === e.id) review = `<div class="muted">Recording. Press ◆ MARK (or X) when you hear something; you can listen back and write comments as soon as it stops.</div>`;
+    else if (e.clip && e.clip.duration === 0) review = `<div class="muted">Saving the recording…</div>`;
+    else if (e.clip && !this.noAudio.has(e.id)) {
+      review = `<div class="log-wave"><canvas id="logWave" height="72"></canvas></div>
+        <div class="amx-row"><button class="small" id="rvPlay" ${rec?.id === e.id ? "disabled" : ""}>▶ PLAY</button><button class="small" id="rvBack" title="Back 5 seconds">−5 s</button><button class="small" id="rvFwd" title="Forward 5 seconds">+5 s</button>
+          <span class="mini" id="rvTime">0:00.0</span><button class="small mark" id="rvMark" ${rec?.id === e.id ? "disabled" : ""} title="Pins a comment at the playhead and pauses so you can type">＋ COMMENT HERE</button></div>`;
+    } else if (e.clip) review = `<div class="muted">The audio for this one is no longer stored on this computer, but its details and comments are kept.</div>`;
+    else if (e.kind === "automix") review = `<div class="muted">No recording for this blend (blend recording was off).</div>`;
+    const tagOpts = FEEDBACK_TAGS.map(([k, l]) => `<option value="${k}">${esc(l)}</option>`).join("");
+    const rows = ms.map((m) => `<div class="mom" data-mid="${m.id}"><div class="amx-row"><button class="small mt" data-seek="${m.t}" title="Jump here">${this.tsec(m.t)}</button><input type="text" class="mtext" data-mtext="${m.id}" value="${esc(m.text)}" placeholder="What did you hear here?" /><button class="small" data-mdel="${m.id}" title="Delete this comment">✕</button></div>
+        <div class="mini mmeta">${m.inPos !== null ? `incoming song at ${this.tsec(m.inPos)} · outgoing at ${this.tsec(m.outPos ?? 0)}${m.phaseErrMs !== null ? ` · beat error ${m.phaseErrMs} ms` : ""}` : "position not available"}${m.live ? " · marked live" : ""}</div>
+        <div class="log-tags">${m.tags.map((t) => `<label class="on" data-mtag="${m.id}:${t}" title="Remove">${esc(FEEDBACK_TAGS.find((x) => x[0] === t)?.[1] ?? t)} ✕</label>`).join("")}<select data-madd="${m.id}"><option value="">+ tag</option>${tagOpts}</select></div></div>`).join("");
+    box.innerHTML = head + live + `
+      <div class="log-line"><b>#${e.id}</b> ${e.kind === "manual" ? esc(String(p.label ?? "Manual mix")) : `${esc(e.out.title)} → ${esc(e.inn.title)}<br><span class="mini">${esc(String(p.label ?? ""))}`} · ${esc(e.result.outcome)}${e.result.maxPhaseErrMs !== null ? ` · beat error median ${e.result.medianPhaseErrMs} ms, worst ${e.result.maxPhaseErrMs} ms` : ""}${e.kind === "manual" ? "" : "</span>"}</div>
+      ${review}
+      <div class="log-moms">${rows || (e.clip ? `<div class="muted">No comments yet. Listen, then press ＋ COMMENT HERE.</div>` : "")}</div>
+      <div class="amx-row"><span class="mini">OVERALL</span>${(["good", "ok", "bad"] as const).map((r) => `<button class="small rate ${fb.rating === r ? "on" : ""}" data-rate="${r}">${r.toUpperCase()}</button>`).join("")}</div>
       <div class="log-tags">${FEEDBACK_TAGS.map(([k, label]) => `<label class="${fb.tags.includes(k) ? "on" : ""}"><input type="checkbox" data-tag="${k}" ${fb.tags.includes(k) ? "checked" : ""} /> ${esc(label)}</label>`).join("")}</div>
-      <textarea id="logNotes" rows="2" placeholder="What did you hear? (for example: at 1:32 the kick sat on the snare)">${esc(fb.notes)}</textarea>
-      <div class="amx-row"><button class="small" id="logCopy" title="Copy the latest transition as JSON">COPY LAST</button><button class="small" id="logCopyAll" title="Copy every saved transition as JSON">COPY ALL</button><button class="small" id="logDl" title="Download every saved transition as a .json file">DOWNLOAD</button><button class="small" id="logClear" title="Delete the saved log">CLEAR</button><span class="mini" id="logMsg">${this.log.entries.length} saved</span></div>`;
+      <textarea id="logNotes" rows="2" placeholder="Overall notes about this blend">${esc(fb.notes)}</textarea>
+      <div class="amx-row"><button class="small" id="logCopy" title="Copy this transition as JSON">COPY THIS</button><button class="small" id="logCopyAll" title="Copy every saved transition as JSON">COPY ALL</button><button class="small" id="logDl" title="Download every saved transition as a .json file">DOWNLOAD</button><button class="small" id="logClear" title="Delete the saved log and recordings">CLEAR</button><span class="mini" id="logMsg">${this.log.entries.length} saved</span></div>`;
     const msg = (t: string) => { this.$("logMsg").textContent = t; };
-    this.$("logFlag").onclick = () => msg(this.log.flag() ? "Moment flagged" : "No blend is running");
+    this.wireHead(box, e);
     box.querySelectorAll<HTMLElement>("[data-rate]").forEach((b) => (b.onclick = () => this.log.rate(e, b.dataset.rate as "good" | "ok" | "bad")));
     box.querySelectorAll<HTMLInputElement>("[data-tag]").forEach((c) => (c.onchange = () => { this.log.toggleTag(e, c.dataset.tag as FeedbackTag); }));
     this.$<HTMLTextAreaElement>("logNotes").oninput = (ev) => this.log.setNotes(e, (ev.target as HTMLTextAreaElement).value);
-    const copy = async (all: boolean) => { try { await navigator.clipboard.writeText(this.log.report(!all)); msg(all ? "Copied all" : "Copied last"); } catch { msg("Copy blocked: use DOWNLOAD"); } };
+    const copy = async (all: boolean) => { try { await navigator.clipboard.writeText(this.log.report(!all, all ? undefined : e)); msg(all ? "Copied all" : "Copied this one"); } catch { msg("Copy blocked: use DOWNLOAD"); } };
     this.$("logCopy").onclick = () => void copy(false);
     this.$("logCopyAll").onclick = () => void copy(true);
     this.$("logDl").onclick = () => {
       const url = URL.createObjectURL(new Blob([this.log.report(false)], { type: "application/json" }));
       const a = document.createElement("a"); a.href = url; a.download = `djtool-transitions-${new Date().toISOString().slice(0, 16).replace(/[:T]/g, "-")}.json`; a.click(); URL.revokeObjectURL(url); msg("Downloaded");
     };
-    this.$("logClear").onclick = () => this.log.clear();
+    this.$("logClear").onclick = () => { this.review.stop(); this.log.clear(); };
+    // review player
+    const byId = (id: string) => ms.find((m) => String(m.id) === id) as Moment;
+    box.querySelectorAll<HTMLElement>("[data-seek]").forEach((b) => (b.onclick = () => { this.review.seek(parseFloat(b.dataset.seek!)); this.review.play(); }));
+    box.querySelectorAll<HTMLInputElement>("[data-mtext]").forEach((i) => (i.oninput = () => this.log.setMomentText(byId(i.dataset.mtext!), i.value)));
+    box.querySelectorAll<HTMLElement>("[data-mdel]").forEach((b) => (b.onclick = () => this.log.deleteMoment(e, byId(b.dataset.mdel!))));
+    box.querySelectorAll<HTMLElement>("[data-mtag]").forEach((l) => (l.onclick = () => { const [id, t] = l.dataset.mtag!.split(":"); this.log.toggleMomentTag(byId(id), t); }));
+    box.querySelectorAll<HTMLSelectElement>("[data-madd]").forEach((sel) => (sel.onchange = () => { sel.blur(); if (sel.value) this.log.toggleMomentTag(byId(sel.dataset.madd!), sel.value); }));
+    const play = box.querySelector<HTMLButtonElement>("#rvPlay");
+    if (play) {
+      play.onclick = () => { if (this.review.playing) this.review.pause(); else this.review.play(); this.drawWave(); };
+      this.$("rvBack").onclick = () => this.review.seek(this.review.position - 5);
+      this.$("rvFwd").onclick = () => this.review.seek(this.review.position + 5);
+      this.$("rvMark").onclick = () => {
+        const t = this.review.position; this.review.pause();
+        const m = this.log.addMoment(e, t);
+        setTimeout(() => this.el.querySelector<HTMLInputElement>(`[data-mtext="${m.id}"]`)?.focus(), 30);
+      };
+      const cv = this.$<HTMLCanvasElement>("logWave");
+      cv.onclick = (ev) => { const r = cv.getBoundingClientRect(); this.review.seek(((ev.clientX - r.left) / r.width) * this.review.duration); if (!this.review.playing) this.review.play(); };
+      if ((this.review.clipId !== e.id || !this.review.buffer) && e.clip) {
+        const id = e.id;
+        void this.review.load(id).then((ok) => { if (!ok && this.review.clipId === id && !this.review.loading && (e.clip?.duration ?? 0) > 0) { this.noAudio.add(id); this.renderLog(); } else this.drawWave(); });
+      }
+    }
+    this.drawWave();
+  }
+
+  private wireHead(box: HTMLElement, e: { id: number } | null) {
+    const pick = box.querySelector<HTMLSelectElement>("#logPick");
+    if (pick) pick.onchange = () => { this.review.stop(); this.viewId = parseInt(pick.value, 10); this.renderLog(); };
+    this.$("logAuto").onchange = (ev) => { this.log.autoRecord = (ev.target as HTMLInputElement).checked; };
+    this.$("logRec").onclick = async () => {
+      const m = this.api.ensureMixer(); await m.resume(); this.log.setMixer(m);
+      if (this.log.current?.kind === "manual") { this.log.stopManual(); return; }
+      if (!this.log.startManual(m.decks[0], m.decks[1])) this.$("amxLog").insertAdjacentHTML("afterbegin", `<div class="mini">Could not start recording.</div>`);
+      this.viewId = null; this.review.stop();
+    };
+    box.querySelector<HTMLElement>("#logMark")?.addEventListener("click", () => this.markLive());
+    void e;
+  }
+
+  /** Waveform with comment pins and the playhead; also keeps the clock fresh. */
+  private drawWave() {
+    const rec = this.log.recording;
+    const el = this.el.querySelector("#logElapsed"); if (el && rec) el.textContent = this.tsec(this.log.recorder.elapsed);
+    const cv = this.el.querySelector<HTMLCanvasElement>("#logWave");
+    const e = this.viewed();
+    if (!cv || !e) return;
+    const rv = this.review, w = cv.clientWidth || 300, h = cv.height;
+    if (cv.width !== w) cv.width = w;
+    const g = cv.getContext("2d")!;
+    g.clearRect(0, 0, w, h); g.fillStyle = "#141824"; g.fillRect(0, 0, w, h);
+    if (!rv.buffer || rv.clipId !== e.id) { g.fillStyle = "#8a93ab"; g.font = "11px sans-serif"; g.fillText(rv.loading ? "Loading audio…" : "", 8, h / 2); return; }
+    const pk = rv.peaks;
+    g.fillStyle = "#4a6fb3";
+    for (let x = 0; x < w; x++) { const v = pk[Math.min(pk.length - 1, Math.floor((x / w) * pk.length))]; const bh = Math.max(1, v * (h - 6)); g.fillRect(x, (h - bh) / 2, 1, bh); }
+    for (const m of e.moments ?? []) { const x = (m.t / rv.duration) * w; g.fillStyle = "#e8a24a"; g.fillRect(x - 1, 0, 2, h); g.beginPath(); g.moveTo(x - 5, 0); g.lineTo(x + 5, 0); g.lineTo(x, 7); g.fill(); }
+    const px = (rv.position / rv.duration) * w;
+    g.fillStyle = "#fff"; g.fillRect(px - 1, 0, 2, h);
+    const t = this.el.querySelector("#rvTime"); if (t) t.textContent = `${this.tsec(rv.position)} / ${this.tsec(rv.duration)}`;
+    const pb = this.el.querySelector("#rvPlay"); if (pb) pb.textContent = rv.playing ? "❚❚ PAUSE" : "▶ PLAY";
   }
 
   /** Bar 1 is only a guess on a deck the user has not marked: kicks can land on snares if the guess is wrong. */

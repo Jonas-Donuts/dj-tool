@@ -906,6 +906,7 @@ window.addEventListener("keydown", async (e) => {
     if (d.analysis) { e.preventDefault(); markDownbeat(d.analysis, d.position); }
     return;
   }
+  if (e.code === "KeyX") { if (amx.markLive()) e.preventDefault(); return; }
   const hit = KEYS[e.code];
   if (hit) { e.preventDefault(); await ensureMixer().resume(); padPress(hit[0], hit[1], e.shiftKey); }
 });
