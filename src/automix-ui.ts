@@ -1,7 +1,7 @@
 // Automix panel: suggestions for the playing deck, a harmonic queue, and the controls that run or cancel a blend.
 
 import { Automix } from "./automix";
-import type { Deck, Mixer } from "./engine";
+import { Mixer, type Deck } from "./engine";
 import { downbeatConfirmed } from "./analysis";
 import { MAX_BPM_GAP, fallbackPlan, GENRE_INFO, genreOf, harmonizeOrder, orderCost, pairFit, planTransitions, STYLE_INFO, topSuggestions, type Genre, type GenreChoice, type Plan, type Style, type TrackProfile } from "./mixplan";
 import { analyze, type Groove } from "./analysis";
@@ -96,6 +96,10 @@ export class AutomixUI {
             <select id="amxGenre" title="Feel of the music: decides blend length and which transition styles are favoured">${(Object.keys(GENRE_INFO) as GenreChoice[]).map((g) => `<option value="${g}">${esc(GENRE_INFO[g].label)}</option>`).join("")}</select>
             <select id="amxRamp" title="After a blend, return the new track to its own tempo over this many beats"><option value="0">Stay matched</option><option value="8" selected>Return in 8 counts</option><option value="16">Return in 16 counts</option><option value="32">Return in 32 counts</option></select>
           </div>
+          <div class="amx-row">
+            <span class="mini">STRETCH</span>
+            <select id="amxStretch" title="How tempo changes keep the pitch. If a blend sounds smeared or watery, try another and compare.">${Object.entries(Mixer.ENGINES).map(([k, v]) => `<option value="${k}" ${(() => { try { return (localStorage.getItem("djtool.stretch") ?? "soundtouch") === k; } catch { return k === "soundtouch"; } })() ? "selected" : ""}>${esc(v.label)}</option>`).join("")}</select>
+          </div>
           <div class="amx-row amx-styles">${STYLES.map((s) => `<label title="${esc(STYLE_INFO[s].blurb)}"><input type="checkbox" data-style="${s}" checked /> ${STYLE_INFO[s].label}</label>`).join("")}</div>
         </div>
         <div class="amx-sec">
@@ -123,6 +127,7 @@ export class AutomixUI {
       </div>`;
     document.body.appendChild(this.el);
     this.wire();
+    this.$<HTMLSelectElement>("amxStretch").onchange = (e) => void this.api.ensureMixer().setEngine((e.target as HTMLSelectElement).value as keyof typeof Mixer.ENGINES);
     this.log.onChange = () => this.renderLog();
     this.$("amxLog").addEventListener("focusout", () => setTimeout(() => { if (this.logDirty && !this.typing()) this.renderLog(); }, 0));
     this.renderLog();

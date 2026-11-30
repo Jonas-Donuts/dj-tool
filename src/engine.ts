@@ -2,6 +2,7 @@ import type { KeyInfo } from "./key";
 import type { Structure } from "./sections";
 import { SoundTouchNode } from "@soundtouchjs/audio-worklet";
 import soundtouchUrl from "@soundtouchjs/audio-worklet/processor?url";
+import { RubberBandNode } from "./stretch/rb-node";
 import { analyze, Analysis, beatPos, timeAtBeat, localBpm } from "./analysis";
 import { FxSlot } from "./fx";
 import type { StemSet } from "./stems/client";
@@ -19,6 +20,7 @@ export class Mixer {
 
   constructor() {
     this.ctx = new AudioContext({ latencyHint: "interactive" });
+    try { const e = localStorage.getItem("djtool.stretch"); if (e && e in Mixer.ENGINES) { this.engine = e as keyof typeof Mixer.ENGINES; this.keyLatency = Mixer.ENGINES[this.engine].latency; } } catch { /* ignore */ }
     this.master = this.ctx.createGain();
     this.master.connect(this.ctx.destination);
     this.decks = [new Deck(this, "A"), new Deck(this, "B")];
@@ -27,6 +29,22 @@ export class Mixer {
 
   /** Seconds of delay SoundTouch adds. While any deck uses key lock, unlocked decks get the same delay so beats stay aligned. */
   static readonly KEY_LATENCY = 0.032;
+  /** Which engine keeps the pitch while the tempo moves. SoundTouch is the tuned default; Rubber Band is measured a little smoother on sustained vocals and notes. */
+  static readonly ENGINES = {
+    soundtouch: { label: "SoundTouch (tuned, lowest delay)", latency: 0.032 },
+    "rb-fast": { label: "Rubber Band fast", latency: 0.049 },
+    "rb-fine": { label: "Rubber Band fine (best quality, most delay)", latency: 0.1 },
+  } as const;
+  engine: keyof typeof Mixer.ENGINES = "soundtouch";
+  /** Delay every deck gets while another deck is key-locked, so locked and unlocked decks stay aligned. */
+  keyLatency = Mixer.KEY_LATENCY;
+  /** Pick the stretch engine. Decks that are key-locked rebuild their pitch corrector with the new engine. */
+  async setEngine(e: keyof typeof Mixer.ENGINES) {
+    if (e === this.engine) return;
+    this.engine = e; this.keyLatency = Mixer.ENGINES[e].latency;
+    for (const d of this.decks) await d.rebuildStretch();
+    try { localStorage.setItem("djtool.stretch", e); } catch { /* ignore */ }
+  }
   /** WSOLA windows for the key lock. SoundTouch's automatic windows are long (about 110 ms) and move sharp hits (hats, snares) by up to ~8 ms; these keep them within ~2-4 ms and cut the latency to about 30 ms (measured on real tracks at 0.92x to 1.08x). */
   static readonly STRETCH = { sequenceMs: 30, seekWindowMs: 6, overlapMs: 8 } as const;
   get anyKeyLock(): boolean { return this.decks.some((d) => d.keyLock); }
@@ -124,8 +142,8 @@ export class Deck {
 
   // Key lock: sources -> keyIn -> (SoundTouch pitch correction when on) -> low
   private keyIn: GainNode;
-  private st: SoundTouchNode | null = null;
-  private keyDelay: DelayNode;
+  private st: SoundTouchNode | RubberBandNode | null = null;
+  keyDelay: DelayNode;
   /** pre-EQ point: what the deck outputs after key lock; the beat tap listens here */
   private preEq: GainNode;
   tap: BeatTap | null = null;
@@ -159,7 +177,7 @@ export class Deck {
     this.hp = new BiquadFilterNode(ctx, { type: "highpass", frequency: 10, Q: 0.7 });
     this.fx = [new FxSlot(ctx), new FxSlot(ctx), new FxSlot(ctx)];
     this.keyIn = new GainNode(ctx, { gain: 1 });
-    this.keyDelay = new DelayNode(ctx, { maxDelayTime: 0.5, delayTime: Mixer.KEY_LATENCY });
+    this.keyDelay = new DelayNode(ctx, { maxDelayTime: 0.5, delayTime: mixer.keyLatency });
     this.preEq = new GainNode(ctx, { gain: 1 });
     this.preEq.connect(this.low);
     this.keyDelay.connect(this.preEq);
@@ -239,6 +257,7 @@ export class Deck {
     at = Math.max(0, at);
     if (!this.buffer) return;
     this.stopSource();
+    if (this.st instanceof RubberBandNode) this.st.flush();
     const ctx = this.mixer.ctx;
     const make = (buffer: AudioBuffer, dest: AudioNode) => {
       const s = new AudioBufferSourceNode(ctx, {
@@ -338,6 +357,7 @@ export class Deck {
   /** Tell the pitch corrector the current playback speed so the key stays put. */
   private applyKeyParams() {
     if (!this.st) return;
+    if (this.st instanceof RubberBandNode) { this.st.pitch.value = Math.pow(2, this.pitchSemis / 12) / (this.rate * this.bend); return; }
     this.st.playbackRate.value = this.rate * this.bend;
     this.st.pitch.value = Math.pow(2, this.pitchSemis / 12);
   }
@@ -345,13 +365,30 @@ export class Deck {
   /** Switch key lock on/off. The first time, this loads the SoundTouch worklet. */
   async setKeyLock(on: boolean) {
     if (on === this.keyLock) return;
-    if (on) {
-      await this.mixer.ensureSoundTouch();
-      if (!this.st) { this.st = new SoundTouchNode({ context: this.mixer.ctx }); this.st.setStretchParameters({ ...Mixer.STRETCH }); }
-      this.applyKeyParams();
-    }
+    if (on) { await this.buildStretch(); this.applyKeyParams(); }
     this.keyLock = on;
     this.mixer.rerouteKey();
+  }
+
+  /** Create the pitch corrector for the chosen engine (Rubber Band falls back to SoundTouch when it cannot start). */
+  private async buildStretch() {
+    if (this.st) return;
+    const m = this.mixer;
+    if (m.engine !== "soundtouch") {
+      try { this.st = await RubberBandNode.create(m.ctx, m.engine === "rb-fine" ? "finer" : "faster"); return; }
+      catch (err) { console.warn("Rubber Band unavailable, using SoundTouch:", err); m.engine = "soundtouch"; m.keyLatency = Mixer.KEY_LATENCY; this.mixer.decks.forEach((d) => d.keyDelay.delayTime.value = m.keyLatency); }
+    }
+    await m.ensureSoundTouch();
+    const st = new SoundTouchNode({ context: m.ctx }); st.setStretchParameters({ ...Mixer.STRETCH }); this.st = st;
+  }
+
+  /** The engine changed: throw the old pitch corrector away and build the new one if key lock is on. */
+  async rebuildStretch() {
+    this.keyDelay.delayTime.value = this.mixer.keyLatency;
+    if (!this.st) return;
+    this.st.disconnect(); this.st = null;
+    if (this.keyLock) { await this.buildStretch(); this.applyKeyParams(); }
+    this.rerouteKey();
   }
 
   /** Shift the key by whole semitones while the tempo stays (turns key lock on). */

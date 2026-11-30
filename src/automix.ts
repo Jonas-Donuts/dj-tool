@@ -143,17 +143,30 @@ export class Automix {
     // old deck leaves band by band. Faders never do the work, so there is no fade in/out and no dip. The old fader closes only once it is inaudible.
     const closeOut = (from: number) => out.setVolume(this.vOut * (1 - ramp(p, from, 1)));
     switch (plan.style) {
-      case "bass-swap":
-      case "instrumental-layer": {
-        const layer = plan.style === "instrumental-layer";
+      case "bass-swap": {
         inn.setVolume(this.vIn);
         inn.setFilter(0.6 * (1 - ramp(p, 0, 0.5)));
         const swap = ramp(p, 0.5, 0.53);
         inn.setEq("low", lerp(KILL, 0, swap));
         out.setEq("low", lerp(0, KILL, swap));
-        out.setEq("mid", lerp(0, KILL, ramp(p, layer ? 0.55 : 0.5, 0.93)));
-        out.setEq("high", lerp(0, KILL, ramp(p, layer ? 0.5 : 0.6, 0.95)));
+        out.setEq("mid", lerp(0, KILL, ramp(p, 0.5, 0.93)));
+        out.setEq("high", lerp(0, KILL, ramp(p, 0.6, 0.95)));
         closeOut(0.97);
+        break;
+      }
+      case "instrumental-layer": {
+        // The new song's instrumental sits under the old chorus with its bass and low mids held out (high-passed and cut), so the old
+        // vocal and bass stay clean. The old chorus plays to its end; only in its last bar does the bass swap and the old song leave.
+        const bars = plan.beats / 4;
+        const swapAt = bars >= 4 ? (bars - 1) / bars : 0.75;
+        inn.setVolume(this.vIn);
+        inn.setFilter(0.6 * (1 - ramp(p, swapAt - 0.02, swapAt + 0.08)));
+        const swap = ramp(p, swapAt, swapAt + 0.02);
+        inn.setEq("low", lerp(KILL, 0, swap));
+        out.setEq("low", lerp(0, KILL, swap));
+        out.setEq("mid", lerp(0, KILL, ramp(p, swapAt + 0.03, 0.99)));
+        out.setEq("high", lerp(0, KILL, ramp(p, swapAt + 0.02, 0.99)));
+        closeOut(0.99);
         break;
       }
       case "filter-echo": {
@@ -221,8 +234,9 @@ export class Automix {
     }
     // mid-range lane: the new track keeps its mids low until the hand-off point, then the old track's mids give way
     if (plan.style !== "quick-cut") {
-      const mp = plan.handoffBar !== null ? Math.max(0.15, Math.min(0.85, plan.handoffBar / bars)) : 0.5;
-      inn.setEq("mid", lerp(-6, 0, ramp(p, mp - 0.08, mp + 0.1)));
+      const layer = plan.style === "instrumental-layer";
+      const mp = layer ? Math.max(0.5, (bars - 1) / bars + 0.03) : plan.handoffBar !== null ? Math.max(0.15, Math.min(0.85, plan.handoffBar / bars)) : 0.5;
+      inn.setEq("mid", lerp(layer ? -9 : -6, 0, layer ? ramp(p, mp - 0.03, mp + 0.07) : ramp(p, mp - 0.08, mp + 0.1)));
     }
     // both faders up must not sound louder than one: shave the overlap by up to ~2 dB
     const a = this.vIn > 0 ? inn.volume / this.vIn : 0, b = clamp01(1 + out.eqDb.mid / 20) * (this.vOut > 0 ? out.volume / this.vOut : 0);

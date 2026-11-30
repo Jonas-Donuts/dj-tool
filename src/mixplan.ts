@@ -253,6 +253,8 @@ export const MIN_PLAY = 60, MAX_PLAY = 180, MAX_BPM_GAP = 15;
 /** From this tempo gap (fraction) the two songs meet in the middle; the playing song glides this many beats before the blend. */
 export const MEET_FROM = 0.025;
 export const MEET_PRE_BEATS = 16;
+/** A playing song with this much vocal in the stretch is left at its own tempo: stretching shows most on a lead vocal. */
+export const MEET_MAX_VOCAL = 0.3;
 
 export function planTransitions(out: TrackProfile, inn: TrackProfile, opts: PlanOptions): Plan[] {
   const so = out.structure, si = inn.structure;
@@ -300,12 +302,15 @@ export function planTransitions(out: TrackProfile, inn: TrackProfile, opts: Plan
     let ts = tempoScore(matchRate);
     // Meet in the middle: stretching one song by the whole gap smears its hats and snares, so the playing song glides half of the way before the blend starts
     let meet: Plan["meet"] = null;
+    let vocalHeld = false;
     if (mode === "match" && gap > MEET_FROM) {
       const mid = Math.sqrt(targetBpm * inBpm);
       const nativeBps = bps(out.analysis, outStart);
       const preSec = MEET_PRE_BEATS / nativeBps;
       const outTo = (outRate || 1) * (mid / targetBpm);
-      if (outStart - preSec >= opts.now + minLead && outTo >= 0.7 && outTo <= 1.4) {
+      const outVocal = Math.max(0, ...so.sections.filter((x) => x.end > outStart - preSec && x.start < outEnd).map((x) => x.vocal));
+      vocalHeld = outVocal > MEET_MAX_VOCAL;
+      if (!vocalHeld && outStart - preSec >= opts.now + minLead && outTo >= 0.7 && outTo <= 1.4) {
         meet = { outRate: outTo, preBeats: MEET_PRE_BEATS, bpm: mid };
         rate = mid / inBpm;
         ts = tempoScore(rate) * 0.97;
@@ -376,7 +381,7 @@ export function planTransitions(out: TrackProfile, inn: TrackProfile, opts: Plan
       `Leave ${out.name} at bar ${outBar + 1} (${outSec.label}), enter the next track at its ${inSec.label}`,
       key.text,
       mode === "match" && meet ? `Tempo ${targetBpm.toFixed(1)} → ${inBpm.toFixed(1)} BPM: they meet at ${meet.bpm.toFixed(1)} BPM. The playing song glides ${(((meet.outRate / (outRate || 1)) - 1) * 100).toFixed(1)}% over the ${meet.preBeats} beats before the blend and the new song is stretched ${((rate - 1) * 100).toFixed(1)}%, so neither is stretched far`
-        : mode === "match" ? `Tempo ${targetBpm.toFixed(1)} → ${inBpm.toFixed(1)} BPM (${rate >= 1 ? "+" : ""}${((rate - 1) * 100).toFixed(1)}% on the new track)`
+        : mode === "match" ? `Tempo ${targetBpm.toFixed(1)} → ${inBpm.toFixed(1)} BPM (${rate >= 1 ? "+" : ""}${((rate - 1) * 100).toFixed(1)}% on the new track${vocalHeld ? `; ${out.name} has a lead vocal here, so it stays at its own tempo and only the new track is stretched` : ""})`
         : mode === "reset" ? `Tempo reset: ${targetBpm.toFixed(1)} → ${inBpm.toFixed(1)} BPM. The old track clears out first, the new one lands on beat 1 at its own tempo`
         : `Tempo bridge: the old track glides ${targetBpm.toFixed(1)} → ${inBpm.toFixed(1)} BPM inside the breakdown, where there are no drums to reveal it`,
       groove.text,
